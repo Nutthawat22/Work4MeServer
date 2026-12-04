@@ -326,3 +326,9 @@ def acp_clients() -> Iterator[Callable[[Env], AcpClient]]:
         if client.proc.poll() is None:
             client.kill()
         assert not client.protocol_violations, client.protocol_violations
+
+
+@pytest.fixture(autouse=True)
+def _real_tests(monkeypatch):
+    """The suite exercises real testing even while the runner's temporary TEST_BYPASS is on."""
+    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", False)

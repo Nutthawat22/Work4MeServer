@@ -257,3 +257,36 @@ def test_lock_regeneration_falls_back_to_legacy_peer_deps(repo, workdir, monkeyp
             job.store.close()
 
     asyncio.run(run())
+
+
+def test_temporary_bypass_goes_from_ac_review_to_success_without_testing(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+    calls = []
+
+    async def execution(*argv, timeout):
+        assert argv[0] == "bwrap", f"nothing but OpenCode runs while testing is bypassed: {argv[:2]}"
+        edit, workspace, _ = _agent(argv)
+        calls.append("implement" if edit else "review")
+        if edit:
+            (workspace / "feature.ts").write_text("export const x = 1\n")
+            return _text("Done")
+        return _text(APPROVED)
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert calls == ["implement", "review"]
+            assert final["result"]["unit"] == final["result"]["integration"] == "bypassed"
+            assert final["result"]["acCoverage"] == ["AC-1"]
+            tested = final["result"]["commit"]
+            assert git("rev-parse", f"{tested}^", cwd=repo.path) == final["result"]["reviewedCommit"]
+            assert "Work4Me tests bypassed for j1" in git("log", "-1", "--format=%B", tested, cwd=repo.path)
+        finally:
+            job.store.close()
+
+    asyncio.run(run())

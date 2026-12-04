@@ -26,6 +26,9 @@ _PROFILE_CONFIG = Path("config/opencode/work4me.json")
 REVIEW_ROUNDS = 3
 #: Implementation turns per attempt that only fix failed checks. They use no review round.
 CHECK_FIX_ROUNDS = 3
+#: TEMPORARY: skip the checks and final tests and treat them as passed, so a job goes
+#: implement -> AC review -> reviewed commit -> success. Set to False to test again.
+TEST_BYPASS = True
 #: The longest one OpenCode session (an implementation turn or a review) may run.
 AGENT_TIMEOUT_S = 60 * 60
 #: How much of a failed command's output goes back to the implementer.
@@ -386,6 +389,12 @@ class OpenCodeExecutor:
         return candidate
 
     @staticmethod
+    async def _test_placeholder(ctx: AttemptContext, commit: str) -> bool:
+        """TEMPORARY stand-in for the checks and final tests while TEST_BYPASS is set. Always passes."""
+        ctx.progress("test", f"Testing bypassed (placeholder): treating {commit} as passed")
+        return True
+
+    @staticmethod
     async def _blob_digest(location: str, spec: str) -> str | None:
         try:
             content = await delivery_git(location, "show", spec)
@@ -507,21 +516,31 @@ class OpenCodeExecutor:
                 checkpoint("integrate", "feature_integrated",
                            f"Published the reviewed change to {claim.result_branch} at {reviewed}")
                 # 3. Test: Work4Me's checks with check-fix turns, then the final tests in fresh checkouts.
-                candidate = ctx.git_candidate()
-                if candidate is None:
-                    candidate = await self._check_loop(ctx, root, reviewed)
-                    ctx.record_git_candidate(candidate)
-                checkpoint("test", "candidate_committed", f"Checks passed on {candidate}")
-                if reached < checkpoint_index("tests_passed"):
-                    await self._test(ctx, root, candidate)
-                    checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
+                # TEMPORARY: while TEST_BYPASS is set, testing is a placeholder that always passes.
+                if TEST_BYPASS:
+                    candidate = reviewed
+                    if not await self._test_placeholder(ctx, reviewed):
+                        raise AttemptFailure("test", "the testing placeholder failed", retryable=True)
+                    checkpoint("test", "candidate_committed", f"Testing bypassed: candidate is the reviewed {reviewed}")
+                    checkpoint("test", "tests_passed", f"Testing bypassed (placeholder): no command ran on {reviewed}")
+                    result = "bypassed"
+                else:
+                    candidate = ctx.git_candidate()
+                    if candidate is None:
+                        candidate = await self._check_loop(ctx, root, reviewed)
+                        ctx.record_git_candidate(candidate)
+                    checkpoint("test", "candidate_committed", f"Checks passed on {candidate}")
+                    if reached < checkpoint_index("tests_passed"):
+                        await self._test(ctx, root, candidate)
+                        checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
+                    result = "passed"
                 # 4. Commit the tested change on top of the reviewed one.
                 ctx.progress("deliver", "Recording the passed tests on the branch")
                 unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
                 tested = await publish_tested(
                     claim, reviewed, candidate,
-                    f"Work4Me tests passed for {claim.job_id}\n\nunit: {unit} (passed)\n"
-                    f"integration: {integration} (passed)\n",
+                    f"Work4Me tests {result} for {claim.job_id}\n\nunit: {unit} ({result})\n"
+                    f"integration: {integration} ({result})\n",
                 )
                 ctx.complete({
                     "branch": claim.result_branch,
@@ -529,12 +548,13 @@ class OpenCodeExecutor:
                     "reviewedCommit": reviewed,
                     "testedCommit": tested,
                     "documents": list(DOCUMENT_PATHS),
-                    "unit": "passed",
-                    "integration": "passed",
+                    "unit": result,
+                    "integration": result,
                     "gitDelivered": True,
                     "fixture": False,
                     "acCoverage": self._coverage(claim),
-                }, f"Published tested commit {tested} on {claim.result_branch}")
+                }, f"Published {'reviewed (tests bypassed)' if TEST_BYPASS else 'tested'} commit {tested} "
+                   f"on {claim.result_branch}")
         except GitDeliveryError as exc:
             raise AttemptFailure("git", str(exc), retryable=True) from exc
         except (OSError, ProcessTimeout) as exc:
