@@ -26,6 +26,8 @@ _PROFILE_CONFIG = Path("config/opencode/work4me.json")
 REVIEW_ROUNDS = 3
 #: Implementation turns per attempt that only fix failed checks. They use no review round.
 CHECK_FIX_ROUNDS = 3
+#: The longest one OpenCode session (an implementation turn or a review) may run.
+AGENT_TIMEOUT_S = 60 * 60
 #: How much of a failed command's output goes back to the implementer.
 OUTPUT_LIMIT = 6000
 
@@ -182,7 +184,7 @@ class OpenCodeExecutor:
             sandbox.extend(("--setenv", key, value))
         code, out, err = await _process(
             *sandbox, "--", "/opencode", "run", "--pure", "--format", "json",
-            "--model", self._coding_model if edit else self._review_model, "--", prompt, timeout=420,
+            "--model", self._coding_model if edit else self._review_model, "--", prompt, timeout=AGENT_TIMEOUT_S,
         )
         texts: list[str] = []
         provider_error = None
