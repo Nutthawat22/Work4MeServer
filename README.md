@@ -18,6 +18,8 @@ On Linux with `uv`, Python 3.12 or newer, and Git, run the installer once from t
 
 The installer prints the executable's full path. It installs from this checkout in editable mode, so source changes take effect the next time you launch the command. Keep the checkout in place while using the installed command.
 
+It also runs `work4me init`, which creates `work4me.env` and `opencode.json` in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/` from commented templates, with mode 0600. It never replaces an existing file, so you can run the installer again after an update. It then checks the `opencode` runner's prerequisites and prints the remaining steps, including the AI-SDLC registration for this checkout. The template's `opencode.json` holds a placeholder API key, and the daemon refuses to start until you replace it or remove `apiKey` and set `WORK4ME_OPENCODE_AUTH`. Run `work4me init --config /path/to/work4me.env` to create the files somewhere else.
+
 Start the daemon from any directory and leave it running. Press Ctrl+C to stop it.
 
 ```sh
@@ -30,7 +32,7 @@ Neither fixture runner needs a model provider.
 
 ### Run with OpenCode
 
-The pilot needs OpenCode on the daemon's PATH, Bubblewrap, and Docker. To give your installation its own provider settings, create these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`.
+The pilot needs OpenCode on the daemon's PATH, Bubblewrap, and Docker. The installer creates these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`; edit them to give your installation its own provider settings.
 
 `work4me.env`
 
@@ -162,7 +164,7 @@ work4me-fixture: {"failBefore": "tests_passed", "kind": "setup", "retryable": tr
 
 Work4Me chooses its own checks. A root `work4me.json` such as `{"unit": ["npm", "test"], "integration": ["npm", "run", "build"]}` sets them per project. Otherwise they come from `package.json` scripts: `test:unit`, `test`, `typecheck`, `lint` or `build` for unit, and `test:integration`, `build`, `typecheck`, `lint` or `test` for integration, preferring a different script for each. The result record is written under `${XDG_STATE_HOME:-$HOME/.local/state}/work4me/ai-sdlc/`.
 
-1. Run `./scripts/install-work4me` and keep `work4me serve` running with the `opencode` runner, as the same OS user as AI-SDLC. AI-SDLC launches the agent with only `HOME`, `PATH` and a few other variables. Keep the daemon on its default socket, or set `WORK4ME_SOCKET` in `~/.config/work4me/work4me.env`, which the agent also reads.
+1. Run `./scripts/install-work4me`, fill in `opencode.json`, and keep `work4me serve` running with the `opencode` runner, as the same OS user as AI-SDLC. AI-SDLC launches the agent with only `HOME`, `PATH` and a few other variables. Keep the daemon on its default socket, or set `WORK4ME_SOCKET` in `~/.config/work4me/work4me.env`, which the agent also reads.
 2. Register the folder in `~/.config/ai-sdlc/external_agents.yaml`, then propose and activate it with `ai-sdlc agents`:
 
    ```yaml

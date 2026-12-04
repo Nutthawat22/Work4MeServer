@@ -23,10 +23,24 @@ def main(argv: list[str] | None = None) -> int:
     acp = commands.add_parser("acp", help="run the ACP stdio bridge")
     acp.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
     acp.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
+    init = commands.add_parser("init", help="create the settings files from templates (never replaces them)")
+    init.add_argument("--config", type=Path, help="settings file to create (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
     aisdlc = commands.add_parser("ai-sdlc-acp", help="run the ACP agent for AI-SDLC's external Code stage")
     aisdlc.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
     aisdlc.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
     args = parser.parse_args(argv)
+
+    if args.command == "init":
+        from .init_config import init_config
+
+        try:
+            results = init_config(args.config)
+        except OSError as exc:
+            print(f"work4me: cannot create the settings files: {exc}", file=sys.stderr)
+            return 1
+        for path, created in results:
+            print(f"{'created' if created else 'kept existing'} {path}")
+        return 0
 
     try:
         if args.command == "serve":

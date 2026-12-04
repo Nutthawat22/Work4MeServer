@@ -278,6 +278,11 @@ def _read_opencode_config(directory: Path, filename: str | None) -> dict[str, An
         raise ConfigError(f"{path}:{exc.lineno}:{exc.colno}: invalid JSON") from None
     if not isinstance(config, dict):
         raise ConfigError(f"{path}: OpenCode config must be a JSON object")
+    if "replace-with-your-api-key" in raw:
+        raise ConfigError(
+            f"{path} still has the template's placeholder API key; put in your key, "
+            "or remove apiKey and set WORK4ME_OPENCODE_AUTH"
+        )
     unsupported = sorted(config.keys() - _OPENCODE_CONFIG_KEYS)
     if unsupported:
         raise ConfigError(f"{path}: unsupported OpenCode config field(s): {', '.join(unsupported)}")
