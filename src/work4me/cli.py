@@ -5,12 +5,29 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import pwd
 import sys
 from pathlib import Path
 
 from . import __version__
 from .config import RUNNERS, load_bridge_settings, load_settings
 from .errors import ConfigError
+
+
+def use_account_home(environ: dict[str, str] | None = None) -> str | None:
+    """Point HOME at this account's home directory; return the replaced value, if any.
+
+    AI-SDLC starts the adapter with a sandbox HOME for its agent sessions. The
+    daemon's settings file and socket live under the account's real home.
+    """
+    environ = os.environ if environ is None else environ  # type: ignore[assignment]
+    account_home = pwd.getpwuid(os.getuid()).pw_dir
+    previous = environ.get("HOME")
+    if previous == account_home:
+        return None
+    environ["HOME"] = account_home
+    return previous
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{'created' if created else 'kept existing'} {path}")
         return 0
 
+    replaced_home = use_account_home() if args.command == "ai-sdlc-acp" else None
+
     try:
         if args.command == "serve":
             settings = load_settings(config_path=args.config, runner_override=args.runner)
@@ -63,6 +82,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "ai-sdlc-acp":
         from .aisdlc import run_ai_sdlc_bridge
+
+        log = logging.getLogger("work4me.aisdlc")
+        if replaced_home is not None:
+            log.info("HOME was %s; using the account's home %s instead", replaced_home, os.environ["HOME"])
+        log.info("using the work4me daemon at %s", bridge.socket_path)
 
         return run_ai_sdlc_bridge(bridge.socket_path)
 

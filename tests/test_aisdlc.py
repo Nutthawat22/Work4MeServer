@@ -320,3 +320,28 @@ def _wait_running_from_stream(client, prompt_id) -> str:
 
 def _daemon_client(acp_clients, env):
     return acp_clients(env)
+
+
+def test_adapter_uses_the_account_home_not_a_sandbox_home(monkeypatch):
+    import pwd
+
+    from work4me.cli import use_account_home
+
+    account = pwd.getpwuid(__import__("os").getuid()).pw_dir
+    environ = {"HOME": "/sandbox/external-agent/home"}
+    assert use_account_home(environ) == "/sandbox/external-agent/home"
+    assert environ["HOME"] == account
+    assert use_account_home(environ) is None
+
+
+def test_adapter_reports_the_socket_it_uses(workdir):
+    import subprocess
+    import sys
+
+    sandbox = workdir / "sandbox-home"
+    sandbox.mkdir()
+    proc = subprocess.run([sys.executable, "-m", "work4me", "ai-sdlc-acp"], input=b"", capture_output=True,
+                          env={"HOME": str(sandbox), "PATH": "/usr/bin:/bin"}, timeout=30)
+    stderr = proc.stderr.decode()
+    assert f"HOME was {sandbox}" in stderr
+    assert "using the work4me daemon at" in stderr and str(sandbox) not in stderr.split("daemon at")[1]
