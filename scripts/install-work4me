@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+if ! command -v uv >/dev/null 2>&1; then
+    printf '%s\n' 'Install uv and put it on PATH before running this script.' >&2
+    exit 1
+fi
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+uv tool install --editable "$project_dir"
+bin_dir=$(uv tool dir --bin)
+printf 'Work4Me command installed at %s/work4me\n' "$bin_dir"

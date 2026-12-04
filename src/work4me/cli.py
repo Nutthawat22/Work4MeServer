@@ -1,0 +1,52 @@
+"""Command line: `work4me serve` runs the daemon, `work4me acp` runs the ACP stdio bridge."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from . import __version__
+from .config import RUNNERS, load_bridge_settings, load_settings
+from .errors import ConfigError
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="work4me", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"work4me {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    serve = commands.add_parser("serve", help="run the job daemon")
+    serve.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
+    serve.add_argument("--runner", choices=RUNNERS, help="job executor (overrides WORK4ME_RUNNER)")
+    acp = commands.add_parser("acp", help="run the ACP stdio bridge")
+    acp.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
+    acp.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "serve":
+            settings = load_settings(config_path=args.config, runner_override=args.runner)
+            settings.require_daemon()
+            log_level = settings.log_level
+        else:
+            bridge = load_bridge_settings(config_path=args.config, socket_path=args.socket)
+            log_level = bridge.log_level
+    except ConfigError as exc:
+        print(f"work4me: configuration error: {exc}", file=sys.stderr)
+        return 2
+    # stdout carries ACP messages in bridge mode, so all logging goes to stderr.
+    logging.basicConfig(stream=sys.stderr, level=log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    if args.command == "serve":
+        from .server import run_daemon
+
+        return run_daemon(settings)
+
+    from .acp import run_bridge
+
+    return run_bridge(bridge.socket_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

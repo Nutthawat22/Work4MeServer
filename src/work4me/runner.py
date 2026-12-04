@@ -1,0 +1,311 @@
+"""The job runner and the deterministic fixture executor.
+
+The runner claims one queued attempt at a time and hands it to an executor.
+Executors report progress through `AttemptContext`; every write checks that the
+attempt is still the job's running attempt.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Protocol, TypeVar
+
+from .git_delivery import GitDeliveryError, build_candidate, publish_candidate
+from .model import CHECKPOINTS, DOCUMENT_PATHS, STAGES, checkpoint_index
+from .store import Claim, StaleAttempt, Store
+
+log = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+class AttemptFailure(Exception):
+    """An executor's classified failure. The runner records it and fails the attempt."""
+
+    def __init__(self, kind: str, message: str, *, retryable: bool, stage: str | None = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.retryable = retryable
+        self.stage = stage
+
+
+class AttemptContext:
+    def __init__(self, store: Store, claim: Claim) -> None:
+        self._store = store
+        self.claim = claim
+        self.finished = False
+
+    @property
+    def job_id(self) -> str:
+        return self.claim.job_id
+
+    @property
+    def attempt(self) -> int:
+        return self.claim.attempt
+
+    def progress(self, stage: str, message: str, *, feature_id: str | None = None, suite: str | None = None) -> None:
+        self._store.record_progress(
+            self.claim.job_no, self.claim.attempt, stage=stage, message=message, feature_id=feature_id, suite=suite
+        )
+
+    def checkpoint(self, stage: str, checkpoint: str, message: str) -> None:
+        self._store.record_progress(
+            self.claim.job_no, self.claim.attempt, stage=stage, message=message, checkpoint=checkpoint
+        )
+
+    def complete(self, result: dict[str, Any], message: str) -> None:
+        self._store.complete_attempt(self.claim.job_no, self.claim.attempt, result, message)
+        self.finished = True
+
+    async def ensure_git_candidate(self) -> str:
+        candidate = self._store.git_candidate(self.claim.job_no)
+        if candidate is None:
+            candidate = await build_candidate(self.claim)
+            self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, candidate)
+        return candidate
+
+    def git_candidate(self) -> str | None:
+        return self._store.git_candidate(self.claim.job_no)
+
+    def record_git_candidate(self, commit: str) -> None:
+        self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, commit)
+
+
+class Executor(Protocol):
+    async def run(self, ctx: AttemptContext) -> None: ...
+
+
+class JobRunner:
+    def __init__(
+        self,
+        store: Store,
+        executor: Executor,
+        settings: dict[str, Any],
+        *,
+        poll_interval: float = 1.0,
+        max_backoff: float = 5.0,
+    ) -> None:
+        self._store = store
+        self._executor = executor
+        self._settings = settings
+        self._poll = poll_interval
+        self._max_backoff = max_backoff
+        self._wake = asyncio.Event()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    async def _persist(self, what: str, write: Callable[[], T]) -> T:
+        """Run a store write, retrying database errors (locked, I/O, full) with backoff.
+
+        The runner must not abandon an attempt in `running`, and one failed
+        write must not stop the daemon, so it waits for the store to recover.
+        """
+        delay = 0.05
+        while True:
+            try:
+                return write()
+            except sqlite3.Error as exc:
+                log.error("cannot %s: %s; retrying in %.2fs", what, exc, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self._max_backoff)
+
+    async def run_forever(self) -> None:
+        while True:
+            self._wake.clear()
+            claim = await self._persist("claim the next attempt", lambda: self._store.claim_next(self._settings))
+            if claim is None:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), self._poll)
+                except TimeoutError:
+                    pass
+                continue
+            await self._run_attempt(claim)
+
+    async def _run_attempt(self, claim: Claim) -> None:
+        ctx = AttemptContext(self._store, claim)
+        log.info("%s attempt %d started after %s", claim.job_id, claim.attempt, claim.resume_checkpoint)
+        try:
+            runner = claim.settings.get("runner")
+            if claim.admitted_runner != runner and "opencode" in (claim.admitted_runner, runner):
+                raise AttemptFailure("setup", f"Restart the daemon with the job's runner ({claim.admitted_runner})",
+                                     retryable=True)
+            await self._executor.run(ctx)
+        except asyncio.CancelledError:
+            # Shutdown. Startup reconciliation fails the attempt at its last checkpoint.
+            raise
+        except StaleAttempt as exc:
+            log.warning("%s: %s", claim.job_id, exc)
+            return
+        except AttemptFailure as failure:
+            await self._fail(ctx, failure.kind, failure.message, failure.retryable, failure.stage)
+            return
+        except Exception as exc:
+            log.exception("%s attempt %d raised an unclassified error", claim.job_id, claim.attempt)
+            await self._fail(ctx, "unclassified", f"{type(exc).__name__}: {exc}", True, None)
+            return
+        if not ctx.finished:
+            await self._fail(ctx, "internal", "the executor returned without completing the job", True, None)
+            return
+        log.info("%s attempt %d complete", claim.job_id, claim.attempt)
+
+    async def _fail(self, ctx: AttemptContext, kind: str, message: str, retryable: bool, stage: str | None) -> None:
+        try:
+            await self._persist(
+                f"record the failure of {ctx.job_id} attempt {ctx.attempt}",
+                lambda: self._store.fail_attempt(
+                    ctx.claim.job_no, ctx.claim.attempt, kind=kind, message=message, retryable=retryable, stage=stage
+                ),
+            )
+            log.info("%s attempt %d failed (%s): %s", ctx.job_id, ctx.attempt, kind, message)
+        except StaleAttempt as exc:
+            log.warning("%s: %s", ctx.job_id, exc)
+
+
+# -- fixture ----------------------------------------------------------------
+
+FIXTURE_DIRECTIVE = "work4me-fixture:"
+
+# Each phase ends at the checkpoint it verifies. A resumed attempt skips every
+# phase at or before the job's recorded checkpoint.
+_FIXTURE_PHASES: tuple[tuple[str, tuple[tuple[str, str, dict[str, str]], ...]], ...] = (
+    (
+        "plan_recorded",
+        (
+            ("prepare", "Prepared the fixture workspace (no Git changes)", {}),
+            ("plan", "Recorded fixture plan with features F1 and F2", {}),
+        ),
+    ),
+    (
+        "feature_integrated",
+        (
+            ("implement", "Fixture feature F1 implemented", {"feature_id": "F1"}),
+            ("implement", "Fixture feature F2 implemented", {"feature_id": "F2"}),
+            ("integrate", "Integrated fixture features F1 and F2", {}),
+        ),
+    ),
+    ("candidate_committed", (("integrate", "Committed fixture candidate with completion documents", {}),)),
+    (
+        "tests_passed",
+        (
+            ("test", "Fixture unit suite passed", {"suite": "unit"}),
+            ("test", "Fixture integration suite passed", {"suite": "integration"}),
+        ),
+    ),
+    ("delivery_verified", (("deliver", "Verified fixture delivery", {}),)),
+)
+
+
+@dataclass(frozen=True)
+class FixtureDirective:
+    """Test control parsed from a `work4me-fixture: {...}` line in the job prompt."""
+
+    fail_before: str | None = None
+    kind: str = "setup"
+    message: str = "fixture failure"
+    retryable: bool = True
+    attempts: tuple[int, ...] = (1,)
+    step_delay: float | None = None
+
+    @classmethod
+    def from_prompt(cls, prompt: str | None) -> FixtureDirective:
+        for line in (prompt or "").splitlines():
+            if line.strip().startswith(FIXTURE_DIRECTIVE):
+                return cls._parse(line.strip()[len(FIXTURE_DIRECTIVE) :])
+        return cls()
+
+    @classmethod
+    def _parse(cls, text: str) -> FixtureDirective:
+        def bad(reason: str) -> AttemptFailure:
+            return AttemptFailure("invalid_fixture", f"invalid fixture directive: {reason}", retryable=False)
+
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise bad(str(exc)) from None
+        if not isinstance(data, dict):
+            raise bad("expected a JSON object")
+        unknown = set(data) - {"failBefore", "kind", "message", "retryable", "attempts", "stepDelay"}
+        if unknown:
+            raise bad(f"unknown keys {sorted(unknown)}")
+        fail_before = data.get("failBefore")
+        if fail_before is not None and fail_before not in CHECKPOINTS[1:]:
+            raise bad(f"failBefore must be one of {CHECKPOINTS[1:]}")
+        attempts = data.get("attempts", [1])
+        if not isinstance(attempts, list) or not all(isinstance(a, int) for a in attempts):
+            raise bad("attempts must be a list of integers")
+        delay = data.get("stepDelay")
+        if delay is not None and (not isinstance(delay, (int, float)) or not 0 <= delay <= 60):
+            raise bad("stepDelay must be between 0 and 60")
+        return cls(
+            fail_before=fail_before,
+            kind=str(data.get("kind", "setup")),
+            message=str(data.get("message", "fixture failure")),
+            retryable=bool(data.get("retryable", True)),
+            attempts=tuple(attempts),
+            step_delay=None if delay is None else float(delay),
+        )
+
+
+class FixtureExecutor:
+    """Simulate coding and tests, optionally publishing a real Git commit."""
+
+    def __init__(self, step_delay: float, *, deliver_git: bool = False) -> None:
+        self._step_delay = step_delay
+        self._deliver_git = deliver_git
+
+    async def run(self, ctx: AttemptContext) -> None:
+        directive = FixtureDirective.from_prompt(ctx.claim.prompt)
+        delay = self._step_delay if directive.step_delay is None else directive.step_delay
+        resume = checkpoint_index(ctx.claim.resume_checkpoint)
+        for target, steps in _FIXTURE_PHASES:
+            if checkpoint_index(target) <= resume:
+                continue
+            stage = steps[-1][0]
+            for step_stage, message, extra in steps:
+                await asyncio.sleep(delay)
+                ctx.progress(step_stage, message, **extra)
+            await asyncio.sleep(delay)
+            if directive.fail_before == target and ctx.attempt in directive.attempts:
+                raise AttemptFailure(directive.kind, directive.message, retryable=directive.retryable, stage=stage)
+            if self._deliver_git and target == "candidate_committed":
+                try:
+                    await ctx.ensure_git_candidate()
+                except GitDeliveryError as exc:
+                    raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
+            if target == "delivery_verified":
+                result = {
+                    "branch": ctx.claim.result_branch,
+                    "commit": ctx.claim.base_commit,
+                    "documents": list(DOCUMENT_PATHS),
+                    "unit": "passed",
+                    "integration": "passed",
+                    "fixture": True,
+                }
+                if self._deliver_git:
+                    try:
+                        candidate = await ctx.ensure_git_candidate()
+                        await publish_candidate(ctx.claim, candidate)
+                    except GitDeliveryError as exc:
+                        raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
+                    result.update(commit=candidate, gitDelivered=True)
+                    ctx.complete(result, f"Published {ctx.claim.result_branch} with fixture documents and simulated tests")
+                else:
+                    ctx.complete(result, f"Delivered {ctx.claim.result_branch} (fixture result; no Git changes)")
+                return
+            ctx.checkpoint(stage, target, f"Verified checkpoint {target} (fixture)")
+
+
+def build_executor(runner: str, step_delay: float) -> Executor:
+    if runner in ("fixture", "git-fixture"):
+        return FixtureExecutor(step_delay, deliver_git=runner == "git-fixture")
+    raise ValueError(f"unknown runner {runner}")
+
+
+assert all(stage in STAGES for _, steps in _FIXTURE_PHASES for stage, _, _ in steps)

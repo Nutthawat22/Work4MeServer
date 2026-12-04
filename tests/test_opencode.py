@@ -1,0 +1,95 @@
+import asyncio
+import json
+from pathlib import Path
+
+from conftest import git, submit_request
+from work4me.config import load_settings
+from work4me.opencode import OpenCodeExecutor
+from work4me.protocol import parse_request, submit_fingerprint
+from work4me.runner import JobRunner
+from work4me.store import Store
+
+
+def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monkeypatch):
+    for name in ("package.json", "package-lock.json"):
+        (repo.path / name).write_text("{}\n")
+    git("add", "-A", cwd=repo.path)
+    git("commit", "-qm", "node project", cwd=repo.path)
+    original = repo.path
+    shallow = workdir / "shallow"
+    git("clone", "--no-local", "--depth", "1", str(original), str(shallow), cwd=workdir)
+    repo.path = shallow
+    repo.sha = git("rev-parse", "HEAD", cwd=repo.path)
+    request = parse_request(submit_request(repo, "opencode-1", testProfile="node-npm", testEnvRef=None,
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"]))
+    auth = workdir / "auth.json"
+    auth.write_text("{}")
+    settings = load_settings({
+        "WORK4ME_RUNNER": "opencode",
+        "WORK4ME_CODING_MODEL": "openai/test-model",
+        "WORK4ME_OPENCODE_AUTH": str(auth),
+        "WORK4ME_STATE_DIR": str(workdir),
+    })
+    calls = []
+    reviews = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            calls.append("agent")
+            if "--bind" in argv[argv.index("/input") + 1:argv.index("/workspace")]:
+                path = Path(argv[argv.index("/workspace") - 1])
+                if reviews:
+                    assert "Read /input/review.md" in argv[-1]
+                (path / "feature.txt").write_text("implemented\n")
+                output = "Done"
+            else:
+                output = ("Fix the first draft.\nVERDICT: REJECTED" if not reviews else
+                          "Reviewed feature.txt.\nVERDICT: APPROVED")
+                reviews.append(output)
+            return 0, json.dumps({"type": "text", "part": {"text": output}}).encode(), b""
+        if argv[1] == "image":
+            return 0, b"sha256:image", b""
+        if "ci" in argv:
+            mount = argv[argv.index("--mount") + 1]
+            dependencies = Path(mount.removeprefix("type=bind,src=").removesuffix(",dst=/workspace"))
+            (dependencies / "node_modules").mkdir()
+        if argv[-1] == "build" and calls.count("build") == 0:
+            calls.append("build")
+            return 1, b"", b""
+        calls.append(argv[-1])
+        return 0, b"", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+    monkeypatch.setattr("work4me.opencode.shutil.which", lambda _: "/usr/bin/true")
+
+    async def run():
+        store = Store(workdir / "opencode.db")
+        try:
+            metadata = settings.job_settings()
+            common = str(repo.path / ".git")
+            store.create_job(request, common, submit_fingerprint(request, common), metadata)
+            runner = JobRunner(store, OpenCodeExecutor(settings), metadata)
+            await runner._run_attempt(store.claim_next(metadata))
+            failed = store.snapshot(1)
+            assert failed["state"] == "failed"
+            assert failed["checkpoint"] == "candidate_committed"
+            assert failed["error"]["kind"] == "test"
+            assert git("branch", "--list", "work4me/j1", cwd=repo.path) == ""
+            candidate = store.git_candidate(1)
+
+            store.accept_retry(parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": "repair"}), "retry")
+            await runner._run_attempt(store.claim_next(metadata))
+            final = store.snapshot(1)
+            assert final["state"] == "complete", final
+            assert final["result"]["commit"] == candidate
+            assert final["result"]["fixture"] is False
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == candidate
+            assert git("rev-parse", "HEAD", cwd=repo.path) == repo.sha
+            assert git("branch", "--list", "work4me/j1", cwd=original) == ""
+            assert git("show", "work4me/j1:feature.txt", cwd=repo.path) == "implemented"
+            assert calls.count("agent") == 4
+            assert calls.count("lint") == calls.count("build") == 2
+        finally:
+            store.close()
+
+    asyncio.run(run())

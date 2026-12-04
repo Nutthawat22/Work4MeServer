@@ -1,0 +1,326 @@
+"""A single OpenCode implementation and review, followed by isolated Node checks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from .config import Settings
+from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate
+from .model import DOCUMENT_PATHS, checkpoint_index
+from .runner import AttemptContext, AttemptFailure
+from .store import Claim
+
+
+class ProcessTimeout(Exception):
+    pass
+
+
+async def _tail(stream: asyncio.StreamReader, limit: int) -> bytes:
+    tail = bytearray()
+    while chunk := await stream.read(65536):
+        tail.extend(chunk)
+        if len(tail) > limit:
+            del tail[:-limit]
+    return bytes(tail)
+
+
+async def _process(*argv: str, timeout: int) -> tuple[int, bytes, bytes]:
+    # This subprocess group is ours even when running in a shared daemon.
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        out, err, code = await asyncio.wait_for(
+            asyncio.gather(_tail(proc.stdout, 4 * 1024 * 1024), _tail(proc.stderr, 65536), proc.wait()),
+            timeout,
+        )
+    except (asyncio.CancelledError, TimeoutError) as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
+        if isinstance(exc, TimeoutError):
+            raise ProcessTimeout(f"{Path(argv[0]).name} exceeded {timeout} seconds") from exc
+        raise
+    return code, out, err
+
+
+async def _checkout(claim: Claim, commit: str, workspace: Path) -> Claim:
+    await delivery_git("--no-pager", "clone", "--quiet", "--shared", "--no-checkout", "--", claim.repository, str(workspace))
+    git_dir = str(workspace / ".git")
+    location = f"--git-dir={git_dir}"
+    try:
+        await delivery_git(location, "cat-file", "-e", f"{commit}^{{commit}}")
+    except GitDeliveryError:
+        # Git disables local object sharing for shallow sources. A reviewed
+        # candidate can exist there before any branch points to it.
+        await delivery_git(location, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                           "--update-shallow", claim.repository, commit)
+    await delivery_git(location, f"--work-tree={workspace}", "checkout", "--quiet", "--detach", commit)
+    return replace(claim, repository=git_dir)
+
+
+def _agent_environment(edit: bool) -> dict[str, str]:
+    # Project tools get explicit permissions and no shell. The outer namespace
+    # also omits the original repository, home directory and daemon state.
+    permission = {
+        "*": "deny",
+        "external_directory": {"*": "deny", "/input": "allow", "/input/**": "allow"},
+        "read": {"*": "allow", "*/.env": "deny", ".env": "deny", "*.env.*": "deny", "/profile/**": "deny"},
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "edit": "allow" if edit else "deny",
+    }
+    return {
+        "HOME": "/profile",
+        "XDG_CONFIG_HOME": "/profile/config",
+        "XDG_DATA_HOME": "/profile/data",
+        "XDG_CACHE_HOME": "/profile/cache",
+        "XDG_STATE_HOME": "/profile/state",
+        "PATH": "/usr/bin:/bin",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",
+        "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+        "OPENCODE_DISABLE_AUTOUPDATE": "true",
+        "OPENCODE_CONFIG_CONTENT": json.dumps({"permission": permission, "share": "disabled"}),
+    }
+
+
+class OpenCodeExecutor:
+    """Opt-in Node pilot. Runs one implementer and a separate read-only review."""
+
+    def __init__(self, settings: Settings) -> None:
+        assert settings.coding_model is not None
+        self._coding_model = settings.coding_model
+        self._review_model = settings.orchestrator_model or settings.coding_model
+        self._image = settings.node_image
+        self._state_dir = settings.state_dir
+        default_data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        self._auth = settings.opencode_auth or default_data / "opencode/auth.json"
+
+    async def _agent(self, profile: Path, workspace: Path, inputs: Path, *, edit: bool, prompt: str) -> str:
+        binary = shutil.which("opencode")
+        if binary is None:
+            raise AttemptFailure("setup", "OpenCode must be installed on the daemon PATH", retryable=True)
+        environment = _agent_environment(edit)
+        sandbox = [
+            "bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+            "--new-session", "--clearenv",
+            "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+            "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+            "--ro-bind-try", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+            "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf", "--ro-bind-try", "/etc/hosts", "/etc/hosts",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--bind", str(profile), "/profile",
+            "--ro-bind", str(inputs), "/input",
+            "--bind" if edit else "--ro-bind", str(workspace), "/workspace",
+            "--tmpfs", "/workspace/.git",
+            "--ro-bind", str(Path(binary).resolve()), "/opencode",
+            "--chdir", "/workspace",
+        ]
+        if (workspace / ".env").is_file() and not (workspace / ".env").is_symlink():
+            sandbox.extend(("--ro-bind", "/dev/null", "/workspace/.env"))
+        for key, value in environment.items():
+            sandbox.extend(("--setenv", key, value))
+        code, out, err = await _process(
+            *sandbox, "--", "/opencode", "run", "--pure", "--format", "json",
+            "--model", self._coding_model if edit else self._review_model, "--", prompt, timeout=420,
+        )
+        texts: list[str] = []
+        provider_error = None
+        for line in out.splitlines():
+            try:
+                event = json.loads(line)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "error":
+                error = event.get("error") or {}
+                provider_error = error.get("name") or "unknown provider error"
+            if event.get("type") == "text":
+                texts.append(event.get("part", {}).get("text", ""))
+        response = "\n".join(texts).strip()
+        if code or provider_error or not response:
+            diagnostic = err.decode("utf-8", "replace").splitlines()
+            if diagnostic and diagnostic[0].startswith("bwrap:"):
+                raise AttemptFailure("setup", diagnostic[0][:300], retryable=True)
+            reason = provider_error or f"exit status {code}, no completed response"
+            raise AttemptFailure("agent", f"OpenCode session failed ({reason})", retryable=True)
+        return response
+
+    async def _implement(self, ctx: AttemptContext, root: Path) -> str:
+        claim = ctx.claim
+        ctx.progress("prepare", "Opening an isolated checkout at the submitted commit")
+        workspace = root / "implementation"
+        local = await _checkout(claim, claim.base_commit, workspace)
+        for directory, subdirectories, files in os.walk(workspace, followlinks=False):
+            if Path(directory) == workspace:
+                subdirectories.remove(".git")
+            if any((Path(directory) / name).is_symlink() for name in (*subdirectories, *files)):
+                raise AttemptFailure("setup", "The OpenCode pilot requires a checkout without symbolic links",
+                                     retryable=False)
+        inputs = root / "inputs"
+        inputs.mkdir()
+        (inputs / "plan.md").write_text(claim.plan_md, encoding="utf-8")
+        (inputs / "spec.md").write_text(claim.spec_md, encoding="utf-8")
+        (inputs / "instructions.md").write_text(claim.prompt or "", encoding="utf-8")
+        profile = root / "profile"
+        auth_directory = profile / "data/opencode"
+        auth_directory.mkdir(parents=True)
+        if not self._auth.is_file():
+            raise AttemptFailure("setup", "OpenCode auth.json was not found. Set WORK4ME_OPENCODE_AUTH.", retryable=True)
+        shutil.copyfile(self._auth, auth_directory / "auth.json")
+        if checkpoint_index(claim.resume_checkpoint) < checkpoint_index("plan_recorded"):
+            ctx.checkpoint("plan", "plan_recorded", "Prepared the submitted plan and specification")
+        location = f"--git-dir={local.repository}"
+        worktree = f"--work-tree={workspace}"
+        review_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
+        review = ""
+        for turn in range(1, 4):
+            ctx.progress("implement", f"Implementation turn {turn} with {self._coding_model}")
+            correction = "Read /input/review.md and address the concrete findings in the current edits. " if review else ""
+            await self._agent(
+                profile, workspace, inputs, edit=True,
+                prompt=(
+                    "Implement the scoped change in /input/plan.md and /input/spec.md in this checkout. "
+                    "First read both files and /input/instructions.md. Use your built-in file tools. "
+                    "Keep the change focused, preserve existing tests, and leave Git and test execution to Work4Me. "
+                    + correction + "Finish with a short summary of the files you changed."
+                ),
+            )
+            await delivery_git(location, worktree, "add", "-A", "--", ":/")
+            diff = await delivery_git(
+                location, worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
+                "--", ":/", *(f":(exclude){path}" for path in DOCUMENT_PATHS),
+            )
+            if not diff:
+                raise AttemptFailure("agent", "OpenCode finished without a source change", retryable=True, stage="implement")
+            (inputs / "changes.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
+            ctx.progress("integrate", f"Reviewing staged changes from turn {turn} with {self._review_model}")
+            review = await self._agent(
+                profile, workspace, inputs, edit=False,
+                prompt=(
+                    "Review the actual staged change in /input/changes.diff against /input/plan.md "
+                    "and /input/spec.md. Read the checkout for context as needed. Identify correctness issues "
+                    "and explain requirement coverage. Review only concrete mismatches or regressions. "
+                    "Work4Me runs tests separately. Use plain text for the verdict, with a final line of exactly "
+                    "VERDICT: APPROVED or VERDICT: REJECTED."
+                ),
+            )
+            (inputs / "review.md").write_text(review, encoding="utf-8")
+            review_file.write_text(review, encoding="utf-8")
+            if review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED":
+                break
+        else:
+            raise AttemptFailure("review", f"OpenCode review rejected the candidate. See {review_file.name}",
+                                 retryable=True)
+        candidate = await commit_candidate(local, index=Path(local.repository) / "index",
+                                           title="Work4Me reviewed implementation", review=review[:12000])
+        await delivery_git(f"--git-dir={claim.repository}", "fetch", "--quiet", "--no-tags",
+                           "--no-write-fetch-head", local.repository, candidate)
+        ctx.record_git_candidate(candidate)
+        return candidate
+
+    async def _docker(self, workspace: Path, image: str, network: str, *command: str) -> int:
+        name = f"work4me-{uuid4().hex}"
+        args = [
+            "docker", "run", "--rm", "--name", name, "--init", "--pull", "never",
+            "--network", network, "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "2g",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:rw,nosuid,size=512m",
+            "--env", "HOME=/tmp", "--mount", f"type=bind,src={workspace},dst=/workspace",
+            "--workdir", "/workspace",
+        ]
+        # A fixed container-side watchdog also bounds execution after daemon death.
+        try:
+            code, _, _ = await _process(*args, "--entrypoint", "/usr/bin/timeout", image,
+                                        "-k", "5", "230", *command, timeout=245)
+        except (asyncio.CancelledError, ProcessTimeout):
+            try:
+                await _process("docker", "rm", "-f", name, timeout=10)
+            except (OSError, ProcessTimeout):
+                pass
+            raise
+        return code
+
+    async def _test(self, ctx: AttemptContext, root: Path, candidate: str) -> None:
+        claim = ctx.claim
+        image_code, image_id, _ = await _process("docker", "image", "inspect", "--format", "{{.Id}}",
+                                                 "--", self._image, timeout=15)
+        if image_code:
+            raise AttemptFailure("setup", f"Node image {self._image} is unavailable locally", retryable=True)
+        image = image_id.decode().strip()
+        ctx.progress("test", f"Using Node test image {image}")
+        checkout = root / "unit"
+        await _checkout(claim, candidate, checkout)
+        dependencies = root / "dependencies"
+        dependencies.mkdir()
+        for name in ("package.json", "package-lock.json"):
+            path = checkout / name
+            if path.is_symlink() or not path.is_file():
+                raise AttemptFailure("setup", f"node-npm requires a regular {name}", retryable=True)
+            shutil.copyfile(path, dependencies / name)
+        ctx.progress("test", "Installing locked Node dependencies in a separate container")
+        if await self._docker(dependencies, image, "bridge", "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"):
+            raise AttemptFailure("setup", "npm ci failed in the dependency container", retryable=True)
+        for suite in ("unit", "integration"):
+            if suite == "integration":
+                checkout = root / suite
+                await _checkout(claim, candidate, checkout)
+            # Tools such as TypeScript and Vite write caches under node_modules.
+            # Give each suite a writable copy so those writes cannot affect the other suite.
+            await asyncio.to_thread(
+                shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
+            )
+            ctx.progress("test", f"Running {suite} command on {candidate}", suite=suite)
+            code = await self._docker(checkout, image, "none", *claim.inputs[suite])
+            if code:
+                kind = "setup" if code in (124, 125, 126, 127, 137) else "test"
+                raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True)
+            ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
+
+    async def run(self, ctx: AttemptContext) -> None:
+        if ctx.claim.inputs["testProfile"] != "node-npm" or ctx.claim.inputs.get("testEnvRef") is not None:
+            raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm with no testEnvRef", retryable=False)
+        try:
+            with TemporaryDirectory(prefix="work4me-opencode-") as directory:
+                root = Path(directory)
+                candidate = ctx.git_candidate()
+                if candidate is None:
+                    candidate = await self._implement(ctx, root)
+                resume = checkpoint_index(ctx.claim.resume_checkpoint)
+                if resume < checkpoint_index("feature_integrated"):
+                    ctx.checkpoint("integrate", "feature_integrated", "Recorded the reviewed source change")
+                if resume < checkpoint_index("candidate_committed"):
+                    ctx.checkpoint("integrate", "candidate_committed", f"Recorded candidate {candidate}")
+                if resume < checkpoint_index("tests_passed"):
+                    await self._test(ctx, root, candidate)
+                    ctx.checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
+                ctx.progress("deliver", "Verifying and publishing the tested commit")
+                await publish_candidate(ctx.claim, candidate)
+                ctx.complete({
+                    "branch": ctx.claim.result_branch,
+                    "commit": candidate,
+                    "documents": list(DOCUMENT_PATHS),
+                    "unit": "passed",
+                    "integration": "passed",
+                    "gitDelivered": True,
+                    "fixture": False,
+                }, f"Published tested commit {candidate}")
+        except GitDeliveryError as exc:
+            raise AttemptFailure("git", str(exc), retryable=True) from exc
+        except (OSError, ProcessTimeout) as exc:
+            raise AttemptFailure("setup", str(exc), retryable=True) from exc
