@@ -34,6 +34,8 @@ Use one Python daemon with an asynchronous socket handler and one job runner. A 
 
 Load daemon configuration at startup from `$XDG_CONFIG_HOME/work4me/work4me.env` with the design's home-directory fallback. Record effective model IDs and non-secret settings per job. Keep the socket, database, logs and worktree roots under service control. Run project tools with access to the assigned workspace and declared resources only. Enforce wall-time limits on planning and coding turns as well as suite runs. Keep provider credentials in the agent runtime and the Docker socket in the executor's control plane.
 
+The OpenCode pilot reads per-installation provider and model settings from `opencode.json`. See the [supported providers and credential setup](../README.md#supported-opencode-providers).
+
 ## Admission and durable records
 
 On submit, resolve the repository's Git common directory, verify the full base SHA names a commit, and retain the exact UTF-8 contents of the decoded Markdown strings. Compute the request fingerprint from the canonical repository identity, base SHA, document digests, command arrays in order, profile, environment reference, protocol version and optional prompt. Preserve the original submission as evidence. For a replay, consult the stored request before scheduling work. Equal inputs return the recorded job identity. Reusing a key for a different payload returns a conflict.

@@ -79,6 +79,47 @@ def test_explicit_config_must_exist(tmp_path):
         load_settings(env_for(tmp_path, WORK4ME_CONFIG=str(tmp_path / "missing.env")))
 
 
+def test_opencode_config_follows_selected_settings_file(tmp_path):
+    settings_path = tmp_path / "standalone.env"
+    settings_path.write_text("WORK4ME_RUNNER=opencode\n")
+    (tmp_path / "opencode.json").write_text('{"model":"local/coding"}')
+    (tmp_path / "other.json").write_text(
+        '{"model":"local/other","provider":{"local":{"options":{"apiKey":"test-key"}}}}'
+    )
+    settings = load_settings(env_for(tmp_path), settings_path)
+    settings.require_daemon()
+    assert settings.job_settings()["codingModel"] == "local/coding"
+
+    env = env_for(tmp_path, WORK4ME_OPENCODE_CONFIG="other.json")
+    settings = load_settings(env, settings_path)
+    assert settings.coding_model == "local/other"
+    assert "test-key" not in repr(settings)
+    assert "test-key" not in repr(settings.job_settings())
+
+    settings = load_settings({**env, "WORK4ME_CODING_MODEL": "local/override"}, settings_path)
+    assert settings.job_settings()["codingModel"] == "local/override"
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        (None, "does not exist"),
+        ('{"model":', "invalid JSON"),
+        ("[]", "must be a JSON object"),
+        ('{"model":4}', "model must use provider/model format"),
+        ('{"permission":"allow"}', "unsupported OpenCode config field"),
+    ],
+)
+def test_invalid_opencode_config(tmp_path, content, message):
+    path = tmp_path / "opencode.json"
+    if content is not None:
+        path.write_text(content)
+    env = env_for(tmp_path, WORK4ME_RUNNER="opencode", WORK4ME_OPENCODE_CONFIG=str(path))
+    with pytest.raises(ConfigError, match=message):
+        load_settings(env)
+    assert load_settings(env, runner_override="fixture").runner == "fixture"
+
+
 @pytest.mark.parametrize("line", ["JUST_A_KEY", "1BAD=x", "KEY='unterminated"])
 def test_env_file_syntax_errors(line):
     with pytest.raises(ConfigError, match="work4me.env:2"):
