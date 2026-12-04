@@ -24,7 +24,8 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
     repo.path = shallow
     repo.sha = git("rev-parse", "HEAD", cwd=repo.path)
     request = parse_request(submit_request(repo, "opencode-1", testProfile="node-npm", testEnvRef=None,
-                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"]))
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
+                                           specMd="# Specification\n- AC-1 Export\n- AC-2 Search\n- AC-3 Paging\n"))
     global_auth = workdir / "opencode" / "auth.json"
     global_auth.parent.mkdir()
     global_auth.write_text('{"openai":{"type":"api","key":"global-key"}}')
@@ -51,6 +52,7 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
     calls = []
     reviews = []
     argv_prompts = []
+    seen_note = []
 
     async def execution(*argv, timeout):
         if argv[0] == "bwrap":
@@ -79,12 +81,18 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
                 path = Path(argv[argv.index("/workspace") - 1])
                 if reviews:
                     assert "Read /input/review.md" in argv[-1]
+                if len(reviews) == 2:
+                    inputs = Path(argv[argv.index("/input") - 1])
+                    assert "Work4Me: this approval leaves AC-2 uncovered" in (inputs / "review.md").read_text()
+                    seen_note.append(True)
                 (path / "feature.txt").write_text("implemented\n")
                 output = "Done"
             else:
                 argv_prompts.append(argv[-1])
-                output = ("Fix the first draft.\nVERDICT: REJECTED" if not reviews else
-                          "Reviewed feature.txt.\nCOVERED: AC-1, AC-3\nVERDICT: APPROVED")
+                output = ("Fix the first draft.\nVERDICT: REJECTED",
+                          # An approval that misses AC-2: Work4Me turns it into a rejection.
+                          "Reviewed feature.txt.\nCOVERED: AC-1, AC-3\nVERDICT: APPROVED",
+                          "Reviewed feature.txt.\nCOVERED: AC-1, AC-2, AC-3\nVERDICT: APPROVED")[len(reviews)]
                 reviews.append(output)
             return 0, json.dumps({"type": "text", "part": {"text": output}}).encode(), b""
         if argv[1] == "image":
@@ -123,13 +131,16 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             assert final["state"] == "complete", final
             assert final["result"]["commit"] == candidate
             assert final["result"]["fixture"] is False
-            assert final["result"]["acCoverage"] == ["AC-1", "AC-3"]
-            assert "COVERED:" in reviews[-1] and "COVERED:" in argv_prompts[-1]
+            assert final["result"]["acCoverage"] == ["AC-1", "AC-2", "AC-3"]
+            assert "COVERED:" in argv_prompts[-1] and "not implemented" in argv_prompts[-1]
+            review = (workdir / "j1-attempt-1-review.md").read_text()
+            assert "COVERED: AC-1, AC-2, AC-3" in review
             assert git("rev-parse", "work4me/j1", cwd=repo.path) == candidate
             assert git("rev-parse", "HEAD", cwd=repo.path) == repo.sha
             assert git("branch", "--list", "work4me/j1", cwd=original) == ""
             assert git("show", "work4me/j1:feature.txt", cwd=repo.path) == "implemented"
-            assert calls.count("agent") == 4
+            assert calls.count("agent") == 6
+            assert seen_note == [True]
             assert calls.count("lint") == calls.count("build") == 2
         finally:
             store.close()

@@ -38,7 +38,7 @@ Read `provider_status`:
 - `outcome`: `passed` only when Work4Me's review approved the change, both checks passed and the change is in the worktree. `failed` and `cancelled` come with `error`, a reason a person can read. `null` means the job is still working.
 - `delivery`: `mode`, `branch`, `commits` (`[{"task": "T-001", "sha": ...}]`), `head` (the worktree's HEAD after delivery) and `uncommitted`. In `commit` mode, `uncommitted` is `false` and `head` is the one new commit: `<commitPrefix> T-001: <title>`. In `working_tree` mode, `head` is unchanged and the change is uncommitted.
 - `tasks`: Work4Me's task list. Work4Me delivers one task, `T-001`, with `id`, `title`, `status` (`done`), `commits` and `files` (the changed project files).
-- `ac_coverage`: the acceptance criteria Work4Me's own review says the change implements, as `{"AC-1": {"tasks": ["T-001"], "files": [...]}}`. Copy it as given. Do not add criteria.
+- `ac_coverage`: the acceptance criteria Work4Me's own review says the change implements, already in `code_manifest.json` form: `[{"ac_id": "AC-1", "tasks": ["T-001"], "files": [...]}]`. Copy it as given into `code_manifest.json`. Do not add criteria. With `outcome` `passed`, it names every AC ID in the approved spec, because Work4Me does not accept a change that leaves one uncovered.
 - `lint` is `not_run`. `unit_tests` is `null`, because Work4Me reports whether each check passed, not test counts.
 - `implementation_result_path`: the same record as a JSON file, which adds the base, tested and delivered commits and the check commands.
 

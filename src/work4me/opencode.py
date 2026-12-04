@@ -37,6 +37,12 @@ def covered_criteria(review: str) -> list[str]:
     return list(dict.fromkeys(_CRITERION.findall(lines[-1])))
 
 
+def uncovered_criteria(spec: str, review: str) -> list[str]:
+    """AC IDs the specification names that the review's `COVERED:` line does not, in specification order."""
+    covered = set(covered_criteria(review))
+    return [criterion for criterion in dict.fromkeys(_CRITERION.findall(spec)) if criterion not in covered]
+
+
 async def _tail(stream: asyncio.StreamReader, limit: int) -> bytes:
     tail = bytearray()
     while chunk := await stream.read(65536):
@@ -246,13 +252,21 @@ class OpenCodeExecutor:
                     "and explain requirement coverage. Review only concrete mismatches or regressions. "
                     "Work4Me runs tests separately. Before the verdict, write one line that starts with COVERED: "
                     "and lists the acceptance criterion IDs from the specification (such as AC-1, AC-2) that the "
-                    "staged change implements, or COVERED: none. Use plain text for the verdict, with a final line "
-                    "of exactly VERDICT: APPROVED or VERDICT: REJECTED."
+                    "staged change implements, or COVERED: none. Reject the change if any acceptance criterion in "
+                    "the specification is not implemented, and name each missing one. Use plain text for the "
+                    "verdict, with a final line of exactly VERDICT: APPROVED or VERDICT: REJECTED."
                 ),
             )
+            approved = review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED"
+            missing = uncovered_criteria(claim.spec_md, review)
+            if approved and missing:
+                # Work4Me, not the reviewer, decides that every criterion is covered.
+                review = (f"{review}\n\nWork4Me: this approval leaves {', '.join(missing)} uncovered. "
+                          "Implement every acceptance criterion in /input/spec.md.\nVERDICT: REJECTED")
+                approved = False
             (inputs / "review.md").write_text(review, encoding="utf-8")
             review_file.write_text(review, encoding="utf-8")
-            if review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED":
+            if approved:
                 break
         else:
             raise AttemptFailure("review", f"OpenCode review rejected the candidate. See {review_file.name}",

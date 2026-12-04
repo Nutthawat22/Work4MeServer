@@ -11,7 +11,8 @@ import pytest
 from conftest import Repo, follow, git, status
 
 from work4me.aisdlc import Refusal, discover_checks, split_request, task_title
-from work4me.opencode import covered_criteria
+from work4me.aisdlc import AiSdlcBridge, Base, Checks, Config, Job
+from work4me.opencode import covered_criteria, uncovered_criteria
 
 CONFIGURE = "_work4me/session/configure"  # the ACP SDK adds the leading underscore on the wire
 STATUS = "_work4me/job/status"
@@ -81,6 +82,26 @@ def test_covered_criteria():
     assert covered_criteria(review) == ["AC-2", "AC-1"]
     assert covered_criteria("COVERED: none\nVERDICT: APPROVED") == []
     assert covered_criteria("VERDICT: APPROVED") == []
+
+
+def test_uncovered_criteria():
+    spec = "- **AC-1** a\n- **AC-2** b\n- AC-3 c, see AC-1"
+    assert uncovered_criteria(spec, "COVERED: AC-3, AC-1\nVERDICT: APPROVED") == ["AC-2"]
+    assert uncovered_criteria(spec, "COVERED: AC-1, AC-2, AC-3") == []
+    assert uncovered_criteria("no criteria", "COVERED: none") == []
+
+
+def test_record_uses_the_code_manifest_coverage_shape(tmp_path):
+    checks = Checks(["npm", "test"], ["npm", "run", "build"], "package.json")
+    job = Job("s1", Config(tmp_path, "commit", "ai/T-1", "T-1", None, False, checks), job_id="j1")
+    delivery = {"mode": "commit", "branch": "ai/T-1", "commits": [{"task": "T-001", "sha": "c" * 40}],
+                "head": "c" * 40, "uncommitted": False}
+    record = AiSdlcBridge._record(job, Base("a" * 40, "a" * 40, "t"), "b" * 40, delivery, "Title", ["app.js"],
+                                  {"acCoverage": ["AC-1", "AC-2", "bogus"], "unit": "passed"})
+    assert record["ac_coverage"] == [{"ac_id": "AC-1", "tasks": ["T-001"], "files": ["app.js"]},
+                                     {"ac_id": "AC-2", "tasks": ["T-001"], "files": ["app.js"]}]
+    assert record["tasks"] == [{"id": "T-001", "title": "Title", "status": "done", "commits": ["c" * 40],
+                                "files": ["app.js"]}]
 
 
 # -- daemon cancel --------------------------------------------------------------
@@ -183,6 +204,7 @@ def test_commit_mode_moves_the_worktree_branch(service, acp_clients, workdir, wo
     assert result["delivery"] == {"mode": "commit", "branch": "ai/T-1",
                                   "commits": [{"task": "T-001", "sha": new_head}],
                                   "head": new_head, "uncommitted": False}
+    assert result["ac_coverage"] == []  # git-fixture runs no review
     record = json.loads(Path(result["implementation_result_path"]).read_text())
     assert record["tasks"][0]["id"] == "T-001" and record["tasks"][0]["status"] == "done"
     assert record["delivered_head"] == new_head and record["job_id"] == result["job_id"]

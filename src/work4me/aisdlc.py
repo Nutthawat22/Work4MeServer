@@ -328,7 +328,7 @@ class AiSdlcBridge(AcpBridge):
             "message": None, "outcome": None, "outcome_scope": "implementation", "error": None,
             "implementation_result_path": None,
             "delivery": {"mode": None, "branch": None, "commits": [], "head": None, "uncommitted": None},
-            "tasks": [], "ac_coverage": {}, "checks": None, "lint": "not_run", "unit_tests": None,
+            "tasks": [], "ac_coverage": [], "checks": None, "lint": "not_run", "unit_tests": None,
             "updated_at": None,
         }
 
@@ -518,7 +518,7 @@ class AiSdlcBridge(AcpBridge):
             "schema_version": 1, "provider": "work4me", "session_id": job.session_id, "job_id": job.job_id,
             "outcome": "passed", "base_commit": base.head, "tested_commit": candidate,
             "delivered_head": delivery["head"], "delivery": delivery, "tasks": [task],
-            "ac_coverage": {c: {"tasks": [TASK_ID], "files": files} for c in criteria},
+            "ac_coverage": [{"ac_id": c, "tasks": [TASK_ID], "files": files} for c in criteria],
             "ac_coverage_source": "work4me_review" if isinstance(covered, list) else None,
             "checks": {"unit": {"command": config.checks.unit, "result": result.get("unit")},
                        "integration": {"command": config.checks.integration, "result": result.get("integration")},
