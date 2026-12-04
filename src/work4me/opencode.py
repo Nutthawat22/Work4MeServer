@@ -323,6 +323,8 @@ class OpenCodeExecutor:
         ctx.progress("test", "Installing locked Node dependencies in a separate container")
         if await self._docker(dependencies, image, "bridge", "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"):
             raise AttemptFailure("setup", "npm ci failed in the dependency container", retryable=True)
+        # npm creates no node_modules for a project without dependencies.
+        (dependencies / "node_modules").mkdir(exist_ok=True)
         for suite in ("unit", "integration"):
             if suite == "integration":
                 checkout = root / suite
