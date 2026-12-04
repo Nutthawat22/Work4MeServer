@@ -10,7 +10,25 @@ The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runn
 
 ## Run
 
-On Linux with `uv`, Python 3.12 or newer, and Git, run the installer once from the project directory.
+### Install uv
+
+Work4Me installs with [uv](https://docs.astral.sh/uv/). Install it as your own user, not with `sudo`, so it lands in `~/.local/bin`:
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Without `curl`, use `wget -qO- https://astral.sh/uv/install.sh | sh`. Open a new terminal, or run `source "$HOME/.local/bin/env"`, then check that it works:
+
+```sh
+uv --version
+```
+
+If the command is not found, `~/.local/bin` is not on your `PATH`. Run `uv tool update-shell` and open a new terminal. You don't need to install Python separately: when the system Python is older than 3.12, uv downloads a suitable one for Work4Me. Avoid the distribution's `uv` package or `pip install uv` into the system Python; they are often outdated or end up off `PATH`. Update uv later with `uv self update`. For other installation methods, see the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+
+### Install Work4Me
+
+On Linux with uv and Git, run the installer once from the project directory.
 
 ```sh
 ./scripts/install-work4me
