@@ -1,4 +1,4 @@
-"""Job operations: submit, status, follow and retry."""
+"""Job operations: submit, status, follow, retry and cancel."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ from typing import Any
 
 from . import gitrepo
 from .errors import JOB_NOT_FOUND, REQUEST_CONFLICT, Work4MeError
-from .model import TERMINAL_EVENT_KINDS, TERMINAL_STATES, format_job_id
+from .model import QUEUED, RUNNING, TERMINAL_EVENT_KINDS, TERMINAL_STATES, format_job_id
 from .protocol import (
+    CancelRequest,
     FollowRequest,
     Request,
     RetryRequest,
@@ -49,6 +50,8 @@ class JobService:
         job_settings: dict[str, Any],
         on_enqueue: Callable[[], None] = lambda: None,
         *,
+        cancel_running: Callable[[int], bool] = lambda job_no: False,
+        cancel_timeout: float = 60.0,
         resolve_repository: Callable[[str], Awaitable[str]] = gitrepo.resolve_repository,
         verify_commit: Callable[[str, str], Awaitable[None]] = gitrepo.verify_commit,
         follow_poll_interval: float = 1.0,
@@ -58,6 +61,8 @@ class JobService:
         self._notifier = notifier
         self._job_settings = job_settings
         self._on_enqueue = on_enqueue
+        self._cancel_running = cancel_running
+        self._cancel_timeout = cancel_timeout
         self._resolve_repository = resolve_repository
         self._verify_commit = verify_commit
         self._poll = follow_poll_interval
@@ -70,6 +75,8 @@ class JobService:
             return self.retry(req)
         if isinstance(req, StatusRequest):
             return self.status(req.job_no)
+        if isinstance(req, CancelRequest):
+            return await self.cancel(req)
         raise TypeError("follow streams events; call follow()")
 
     # -- submit -------------------------------------------------------------
@@ -135,6 +142,34 @@ class JobService:
             return self._replayed_ack(outcome)
         self._on_enqueue()
         return {**outcome, "duplicate": False}
+
+    # -- cancel -------------------------------------------------------------
+
+    async def cancel(self, req: CancelRequest) -> dict[str, Any]:
+        """Stop a queued or running job and return its snapshot once it is terminal.
+
+        The attempt fails with error kind `cancelled` and stays retryable. A job
+        that is already terminal is returned unchanged.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._cancel_timeout
+        requested = False
+        while True:
+            waiter = self._notifier.waiter()
+            snapshot = self.status(req.job_no)
+            if snapshot["state"] in TERMINAL_STATES:
+                return snapshot
+            if snapshot["state"] == QUEUED and self._store.cancel_queued(req.job_no, "Cancelled by the caller"):
+                return self.status(req.job_no)
+            if snapshot["state"] == RUNNING and not requested:
+                requested = self._cancel_running(req.job_no)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return snapshot
+            try:
+                await asyncio.wait_for(waiter.wait(), min(self._poll, remaining))
+            except TimeoutError:
+                pass
 
     # -- status and follow --------------------------------------------------
 

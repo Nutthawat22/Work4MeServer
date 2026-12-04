@@ -1,4 +1,5 @@
-"""Command line: `work4me serve` runs the daemon, `work4me acp` runs the ACP stdio bridge."""
+"""Command line: `work4me serve` runs the daemon, `work4me acp` runs the ACP stdio bridge,
+`work4me ai-sdlc-acp` runs the ACP agent that AI-SDLC's Code stage drives."""
 
 from __future__ import annotations
 
@@ -22,6 +23,9 @@ def main(argv: list[str] | None = None) -> int:
     acp = commands.add_parser("acp", help="run the ACP stdio bridge")
     acp.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
     acp.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
+    aisdlc = commands.add_parser("ai-sdlc-acp", help="run the ACP agent for AI-SDLC's external Code stage")
+    aisdlc.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
+    aisdlc.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
     args = parser.parse_args(argv)
 
     try:
@@ -42,6 +46,11 @@ def main(argv: list[str] | None = None) -> int:
         from .server import run_daemon
 
         return run_daemon(settings)
+
+    if args.command == "ai-sdlc-acp":
+        from .aisdlc import run_ai_sdlc_bridge
+
+        return run_ai_sdlc_bridge(bridge.socket_path)
 
     from .acp import run_bridge
 

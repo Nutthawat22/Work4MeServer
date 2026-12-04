@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 from dataclasses import replace
@@ -23,6 +24,17 @@ _PROFILE_CONFIG = Path("config/opencode/work4me.json")
 
 class ProcessTimeout(Exception):
     pass
+
+
+_CRITERION = re.compile(r"\bAC-[0-9]{1,4}\b")
+
+
+def covered_criteria(review: str) -> list[str]:
+    """AC IDs on the review's last `COVERED:` line, in first-mention order. Empty if absent or `none`."""
+    lines = [line.strip() for line in review.splitlines() if line.strip().upper().startswith("COVERED:")]
+    if not lines:
+        return []
+    return list(dict.fromkeys(_CRITERION.findall(lines[-1])))
 
 
 async def _tail(stream: asyncio.StreamReader, limit: int) -> bytes:
@@ -232,8 +244,10 @@ class OpenCodeExecutor:
                     "Review the actual staged change in /input/changes.diff against /input/plan.md "
                     "and /input/spec.md. Read the checkout for context as needed. Identify correctness issues "
                     "and explain requirement coverage. Review only concrete mismatches or regressions. "
-                    "Work4Me runs tests separately. Use plain text for the verdict, with a final line of exactly "
-                    "VERDICT: APPROVED or VERDICT: REJECTED."
+                    "Work4Me runs tests separately. Before the verdict, write one line that starts with COVERED: "
+                    "and lists the acceptance criterion IDs from the specification (such as AC-1, AC-2) that the "
+                    "staged change implements, or COVERED: none. Use plain text for the verdict, with a final line "
+                    "of exactly VERDICT: APPROVED or VERDICT: REJECTED."
                 ),
             )
             (inputs / "review.md").write_text(review, encoding="utf-8")
@@ -243,6 +257,9 @@ class OpenCodeExecutor:
         else:
             raise AttemptFailure("review", f"OpenCode review rejected the candidate. See {review_file.name}",
                                  retryable=True)
+        (self._state_dir / f"{claim.job_id}-coverage.json").write_text(
+            json.dumps(covered_criteria(review)), encoding="utf-8"
+        )
         candidate = await commit_candidate(local, index=Path(local.repository) / "index",
                                            title="Work4Me reviewed implementation", review=review[:12000])
         await delivery_git(f"--git-dir={claim.repository}", "fetch", "--quiet", "--no-tags",
@@ -308,6 +325,14 @@ class OpenCodeExecutor:
                 raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True)
             ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
 
+    def _coverage(self, claim: Claim) -> list[str] | None:
+        """The AC IDs the approving review named, or None when no review record survives."""
+        try:
+            value = json.loads((self._state_dir / f"{claim.job_id}-coverage.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, list) and all(isinstance(v, str) for v in value) else None
+
     async def run(self, ctx: AttemptContext) -> None:
         if ctx.claim.inputs["testProfile"] != "node-npm" or ctx.claim.inputs.get("testEnvRef") is not None:
             raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm with no testEnvRef", retryable=False)
@@ -335,6 +360,7 @@ class OpenCodeExecutor:
                     "integration": "passed",
                     "gitDelivered": True,
                     "fixture": False,
+                    "acCoverage": self._coverage(ctx.claim),
                 }, f"Published tested commit {candidate}")
         except GitDeliveryError as exc:
             raise AttemptFailure("git", str(exc), retryable=True) from exc

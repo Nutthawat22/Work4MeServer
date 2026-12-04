@@ -121,7 +121,7 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 
 Set `repository` to the absolute path where you want the result branch to appear. Work4Me creates its own isolated checkouts for implementation and testing, then publishes `work4me/<jobId>` back into the submitted repository after the checks pass. Your active checkout stays in place. Each independent clone has its own branches.
 
-The caller sends one JSON object as the text of a `session/prompt`. The four operations are:
+The caller sends one JSON object as the text of a `session/prompt`. The five operations are:
 
 ```json
 {"version": 1, "op": "submit", "requestId": "…", "repository": "/abs/path", "baseCommit": "<full sha>",
@@ -130,7 +130,10 @@ The caller sends one JSON object as the text of a `session/prompt`. The four ope
 {"version": 1, "op": "status", "jobId": "j1"}
 {"version": 1, "op": "follow", "jobId": "j1", "afterSeq": 0}
 {"version": 1, "op": "retry", "requestId": "…", "jobId": "j1"}
+{"version": 1, "op": "cancel", "jobId": "j1"}
 ```
+
+`cancel` stops a queued or running job. It replies with the job snapshot once the job is terminal. The attempt fails with error kind `cancelled` and stays retryable. A job that has already finished is returned unchanged.
 
 Every reply payload arrives as an `agent_message_chunk`, and its text is one JSON object followed by a newline. A `type` field identifies the payload:
 
@@ -152,6 +155,27 @@ For tests, a job's `prompt` can contain a line like this:
 ```text
 work4me-fixture: {"failBefore": "tests_passed", "kind": "setup", "retryable": true, "attempts": [1], "stepDelay": 0.1}
 ```
+
+## Use as the AI-SDLC Code implementer
+
+[`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) is a skill folder for AI-SDLC's external Code stage. Its launcher `bin/work4me-acp` runs `work4me ai-sdlc-acp`. That ACP agent accepts AI-SDLC's configure and status extension methods and its plain-text request. It submits one job, then puts the tested commit into the Code worktree. In `commit` mode, the worktree's branch moves to one new commit. In `working_tree` mode, the change is applied uncommitted. `session/cancel`, SIGTERM, a closed stdin, and AI-SDLC's deadline all cancel the job.
+
+Work4Me chooses its own checks. A root `work4me.json` such as `{"unit": ["npm", "test"], "integration": ["npm", "run", "build"]}` sets them per project. Otherwise they come from `package.json` scripts: `test:unit`, `test`, `typecheck`, `lint` or `build` for unit, and `test:integration`, `build`, `typecheck`, `lint` or `test` for integration, preferring a different script for each. The result record is written under `${XDG_STATE_HOME:-$HOME/.local/state}/work4me/ai-sdlc/`.
+
+1. Run `./scripts/install-work4me` and keep `work4me serve` running with the `opencode` runner, as the same OS user as AI-SDLC. AI-SDLC launches the agent with only `HOME`, `PATH` and a few other variables. Keep the daemon on its default socket, or set `WORK4ME_SOCKET` in `~/.config/work4me/work4me.env`, which the agent also reads.
+2. Register the folder in `~/.config/ai-sdlc/external_agents.yaml`, then propose and activate it with `ai-sdlc agents`:
+
+   ```yaml
+   providers:
+     work4me:
+       skill_dir: "/absolute/path/to/Work4MeServer/ai-sdlc-provider"
+       bind: git
+       roles: [implementer]
+   ```
+
+3. Set `agent_plugin: work4me` on the `implementer` profile in `~/.config/ai-sdlc/stage_profiles.yaml`.
+
+The activation covers only this folder, so Work4Me source changes need no reactivation. Changing a file in `ai-sdlc-provider/` does.
 
 ## Test
 

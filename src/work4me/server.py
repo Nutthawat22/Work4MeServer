@@ -170,7 +170,12 @@ class Daemon:
                 poll_interval=self._poll,
             )
             self.service = JobService(
-                store, notifier, settings.job_settings(), runner.wake, follow_poll_interval=self._poll
+                store,
+                notifier,
+                settings.job_settings(),
+                runner.wake,
+                cancel_running=runner.request_cancel,
+                follow_poll_interval=self._poll,
             )
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGTERM, signal.SIGINT):

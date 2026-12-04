@@ -50,6 +50,7 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
     settings.require_daemon()
     calls = []
     reviews = []
+    argv_prompts = []
 
     async def execution(*argv, timeout):
         if argv[0] == "bwrap":
@@ -81,8 +82,9 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
                 (path / "feature.txt").write_text("implemented\n")
                 output = "Done"
             else:
+                argv_prompts.append(argv[-1])
                 output = ("Fix the first draft.\nVERDICT: REJECTED" if not reviews else
-                          "Reviewed feature.txt.\nVERDICT: APPROVED")
+                          "Reviewed feature.txt.\nCOVERED: AC-1, AC-3\nVERDICT: APPROVED")
                 reviews.append(output)
             return 0, json.dumps({"type": "text", "part": {"text": output}}).encode(), b""
         if argv[1] == "image":
@@ -121,6 +123,8 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             assert final["state"] == "complete", final
             assert final["result"]["commit"] == candidate
             assert final["result"]["fixture"] is False
+            assert final["result"]["acCoverage"] == ["AC-1", "AC-3"]
+            assert "COVERED:" in reviews[-1] and "COVERED:" in argv_prompts[-1]
             assert git("rev-parse", "work4me/j1", cwd=repo.path) == candidate
             assert git("rev-parse", "HEAD", cwd=repo.path) == repo.sha
             assert git("branch", "--list", "work4me/j1", cwd=original) == ""

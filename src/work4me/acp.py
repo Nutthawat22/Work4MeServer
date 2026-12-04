@@ -180,7 +180,11 @@ class AcpBridge:
         elif method == "authenticate":
             self._error(request_id, INVALID_PARAMS, "this agent offers no authentication methods")
         else:
-            self._error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}")
+            self._extension(request_id, method, params)
+
+    def _extension(self, request_id: Any, method: str, params: dict[str, Any]) -> None:
+        """Answer a method outside the ACP core. Subclasses add their extension methods here."""
+        self._error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}")
 
     def _initialize(self, request_id: Any, params: dict[str, Any]) -> None:
         version = params.get("protocolVersion")

@@ -97,9 +97,19 @@ class JobRunner:
         self._poll = poll_interval
         self._max_backoff = max_backoff
         self._wake = asyncio.Event()
+        self._current: tuple[int, asyncio.Task[None]] | None = None
+        self._cancel_requested: int | None = None
 
     def wake(self) -> None:
         self._wake.set()
+
+    def request_cancel(self, job_no: int) -> bool:
+        """Stop the executor of `job_no` if it is the running attempt. The attempt then fails as cancelled."""
+        if self._current is None or self._current[0] != job_no or self._current[1].done():
+            return False
+        self._cancel_requested = job_no
+        self._current[1].cancel()
+        return True
 
     async def _persist(self, what: str, write: Callable[[], T]) -> T:
         """Run a store write, retrying database errors (locked, I/O, full) with backoff.
@@ -130,20 +140,35 @@ class JobRunner:
 
     async def _run_attempt(self, claim: Claim) -> None:
         ctx = AttemptContext(self._store, claim)
+        self._cancel_requested = None
         log.info("%s attempt %d started after %s", claim.job_id, claim.attempt, claim.resume_checkpoint)
         try:
             runner = claim.settings.get("runner")
             if claim.admitted_runner != runner and "opencode" in (claim.admitted_runner, runner):
                 raise AttemptFailure("setup", f"Restart the daemon with the job's runner ({claim.admitted_runner})",
                                      retryable=True)
-            await self._executor.run(ctx)
+            execution = asyncio.create_task(self._executor.run(ctx), name=f"work4me-{claim.job_id}")
+            self._current = (claim.job_no, execution)
+            try:
+                await execution
+            finally:
+                self._current = None
         except asyncio.CancelledError:
-            # Shutdown. Startup reconciliation fails the attempt at its last checkpoint.
-            raise
+            current = asyncio.current_task()
+            if self._cancel_requested != claim.job_no or (current is not None and current.cancelling()):
+                # Shutdown. Startup reconciliation fails the attempt at its last checkpoint.
+                raise
+            self._cancel_requested = None
+            await self._fail(ctx, "cancelled", "Cancelled by the caller", True, None)
+            return
         except StaleAttempt as exc:
             log.warning("%s: %s", claim.job_id, exc)
             return
         except AttemptFailure as failure:
+            if self._cancel_requested == claim.job_no:
+                self._cancel_requested = None
+                await self._fail(ctx, "cancelled", f"Cancelled by the caller ({failure.message})", True, None)
+                return
             await self._fail(ctx, failure.kind, failure.message, failure.retryable, failure.stage)
             return
         except Exception as exc:

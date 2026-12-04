@@ -518,6 +518,28 @@ class Store:
                 db, job_no, attempt=attempt, kind="failed", message=f"Failed ({kind}, {retry_hint}): {message}"
             )
 
+    def cancel_queued(self, job_no: int, message: str) -> bool:
+        """Fail a queued job's waiting attempt as cancelled. False if the job is not queued."""
+        with self._write() as db:
+            job = db.execute("SELECT * FROM jobs WHERE job_no = ?", (job_no,)).fetchone()
+            if job is None or job["state"] != QUEUED:
+                return False
+            attempt = job["current_attempt"]
+            error = {"kind": "cancelled", "message": message}
+            now = utc_now()
+            db.execute(
+                "UPDATE jobs SET state = ?, stage = ?, error_json = ?, retryable = 1 WHERE job_no = ?",
+                (FAILED, RESUME_STAGE[job["checkpoint"]], json.dumps(error), job_no),
+            )
+            db.execute(
+                "UPDATE attempts SET state = ?, ended_at = ?, error_json = ? WHERE job_no = ? AND attempt = ?",
+                (FAILED, now, json.dumps(error), job_no, attempt),
+            )
+            self._append_event(
+                db, job_no, attempt=attempt, kind="failed", message=f"Failed (cancelled, retryable): {message}"
+            )
+            return True
+
     def complete_attempt(self, job_no: int, attempt: int, result: dict[str, Any], message: str) -> int:
         """Persist the delivery receipt, `delivery_verified`, the terminal event and `complete` together.
 

@@ -97,7 +97,7 @@ def test_rejects_invalid_submissions(overrides):
         ({"version": "1", "op": "status", "jobId": "j1"}, "invalid_request"),
         ({"version": True, "op": "status", "jobId": "j1"}, "invalid_request"),
         ({"version": 2, "op": "status", "jobId": "j1"}, "unsupported_version"),
-        ({"version": 1, "op": "cancel", "jobId": "j1"}, "invalid_request"),
+        ({"version": 1, "op": "delete", "jobId": "j1"}, "invalid_request"),
         ({"version": 1, "op": "status", "jobId": "j0"}, "invalid_request"),
         ({"version": 1, "op": "status", "jobId": "J1"}, "invalid_request"),
         ({"version": 1, "op": "follow", "jobId": "j1", "afterSeq": -1}, "invalid_request"),

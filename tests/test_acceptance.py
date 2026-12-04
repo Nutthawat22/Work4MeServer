@@ -323,7 +323,7 @@ def test_admission_errors(service, acp_clients, repo, workdir):
     assert code(submit_request(repo, "bad-8", planMd="  ")) == "invalid_request"
     assert code({"version": 1, "op": "status", "jobId": "42"}) == "invalid_request"
     assert code({"version": 1, "op": "follow", "jobId": "j1", "afterSeq": -1}) == "invalid_request"
-    assert code({"version": 1, "op": "cancel", "jobId": "j1"}) == "invalid_request"
+    assert code({"version": 1, "op": "delete", "jobId": "j1"}) == "invalid_request"
 
     # A rejected request creates no job and consumes no request ID.
     assert not (env.state_dir / "work4me.db").exists() or _job_count(env) == 0

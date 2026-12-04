@@ -49,6 +49,7 @@ _FIELDS = {
     "status": frozenset({"version", "op", "jobId"}),
     "follow": frozenset({"version", "op", "jobId", "afterSeq"}),
     "retry": frozenset({"version", "op", "requestId", "jobId"}),
+    "cancel": frozenset({"version", "op", "jobId"}),
 }
 OPS = tuple(_FIELDS)
 
@@ -87,7 +88,13 @@ class RetryRequest:
     job_no: int
 
 
-Request = SubmitRequest | StatusRequest | FollowRequest | RetryRequest
+@dataclass(frozen=True)
+class CancelRequest:
+    job_id: str
+    job_no: int
+
+
+Request = SubmitRequest | StatusRequest | FollowRequest | RetryRequest | CancelRequest
 
 
 def _invalid(message: str, field: str | None = None) -> Work4MeError:
@@ -192,6 +199,9 @@ def parse_request(obj: Any) -> Request:
     if op == "status":
         job_id, job_no = _job_id(obj)
         return StatusRequest(job_id, job_no)
+    if op == "cancel":
+        job_id, job_no = _job_id(obj)
+        return CancelRequest(job_id, job_no)
     if op == "follow":
         job_id, job_no = _job_id(obj)
         after_seq = obj.get("afterSeq", 0)
