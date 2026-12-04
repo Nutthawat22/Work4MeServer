@@ -2,6 +2,8 @@
 
 Work4Me is designed to take a pinned commit, a plan and a specification, and return a local branch whose commit passed review and both test suites. See the [design](docs/work4me-v2-design.md) and the [architecture](docs/work4me-v2-architecture.md).
 
+External agents and pipelines can load [SKILL.md](SKILL.md) for the ACP contract and job workflow against a running daemon.
+
 ## Status
 
 The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds one coding session, a separate review, and real command execution in Node containers before branch delivery.
@@ -28,14 +30,43 @@ Neither fixture runner needs a model provider.
 
 ### Run with OpenCode
 
-The pilot needs OpenCode on the daemon's PATH, Bubblewrap, Docker, and a provider login in OpenCode. Select a model listed by `opencode models`.
+The pilot needs OpenCode on the daemon's PATH, Bubblewrap, and Docker. To give your installation its own provider settings, create these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`.
+
+`work4me.env`
+
+```dotenv
+WORK4ME_RUNNER=opencode
+```
+
+`opencode.json`
+
+```json
+{
+  "model": "openai/gpt-5",
+  "provider": {
+    "openai": {
+      "options": {
+        "apiKey": "replace-with-your-api-key"
+      }
+    }
+  }
+}
+```
+
+Replace the model ID with one available to your account. For other provider IDs and custom endpoints, see [Supported OpenCode providers](#supported-opencode-providers).
+
+Keep any file containing API keys private (`chmod 600`) and outside submitted repositories. To keep credentials in a separate OpenCode `auth.json`, omit `apiKey` above and set `WORK4ME_OPENCODE_AUTH` in `work4me.env` to the file's absolute path. For API-key authentication, that file uses the format `{"openai":{"type":"api","key":"replace-with-your-api-key"}}`, with the provider ID as the key.
 
 ```sh
 docker pull node:22-bookworm-slim
-WORK4ME_CODING_MODEL=openai/gpt-5.6-sol work4me serve --runner opencode
+work4me serve
 ```
 
-Work4Me uses the local OpenCode `auth.json` by default. Set `WORK4ME_OPENCODE_AUTH` to an absolute path for a separate credential file. An optional `WORK4ME_ORCHESTRATOR_MODEL` selects a different review model. Use a separate `WORK4ME_STATE_DIR` if you run the pilot alongside an existing fixture service and point the ACP bridge at its socket.
+For a portable setup, put both files in a directory of your choice and run `work4me serve --config /path/to/work4me.env`. Work4Me looks for `opencode.json` beside the selected settings file. `WORK4ME_OPENCODE_CONFIG` can point to a different file using an absolute path or a path relative to `work4me.env`. Restart the daemon after changing provider or model settings.
+
+`WORK4ME_CODING_MODEL` overrides the JSON `model`. The review session uses the coding model by default. Set `WORK4ME_ORCHESTRATOR_MODEL` to select a different review model. If you launch the pilot alongside another Work4Me service, set a separate `WORK4ME_STATE_DIR` and point your ACP bridge at its socket.
+
+When no Work4Me OpenCode JSON file is present, `WORK4ME_CODING_MODEL` selects the model and Work4Me uses the device's OpenCode `auth.json` unless you specify `WORK4ME_OPENCODE_AUTH`. With a Work4Me OpenCode JSON file, the runner uses the configured provider settings and any explicitly selected credential file.
 
 Use `"testProfile": "node-npm"` with a root `package.json` and `package-lock.json`. The pilot installs locked dependencies with lifecycle scripts disabled, then runs the two submitted commands in fresh containers without network access. Set `WORK4ME_NODE_IMAGE` to override the local Node image. The pilot uses one implementation session at a time and can revise rejected changes twice before testing. It requires a checkout without symbolic links. A retry reuses the reviewed candidate and reruns both checks if the previous attempt failed during testing.
 
@@ -47,6 +78,27 @@ work4me acp
 
 The daemon creates its state directory on first start. The daemon and bridge default to the same socket at `${XDG_STATE_HOME:-$HOME/.local/state}/work4me/work4me.sock`. To keep the runner selection across launches, set `WORK4ME_RUNNER=fixture` in the settings file and start with `work4me serve`.
 
+### Supported OpenCode providers
+
+Work4Me uses the provider catalog and configuration syntax of your installed OpenCode version. These are common API-key providers. Use the provider ID as the JSON provider key and as the prefix in `model`. For the full catalog and provider-specific requirements, see the [OpenCode v1 provider directory](https://opencode.ai/v1/docs/providers/) or the [OpenCode v2 provider guide](https://opencode.ai/docs/providers/).
+
+| Provider | ID |
+| --- | --- |
+| OpenAI | `openai` |
+| Anthropic | `anthropic` |
+| Google Gemini API | `google` |
+| OpenRouter | `openrouter` |
+| OpenCode Zen and Go | `opencode` and `opencode-go` in v1 |
+| Groq | `groq` |
+| Mistral AI | `mistral` |
+| DeepSeek | `deepseek` |
+| xAI | `xai` |
+| Together AI | `togetherai` |
+
+For a custom OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, or a hosted gateway, set its base URL and list its model IDs in the provider entry. In OpenCode v1, use `provider`, `npm: "@ai-sdk/openai-compatible"`, and `options.baseURL` for a Chat Completions endpoint. In v2, use `providers`, `package`, and `settings.baseURL`. Choose a chat model that supports tool calls for implementation. [OpenCode v1 custom provider setup](https://opencode.ai/v1/docs/providers/#custom-provider) · [OpenCode v2 custom provider setup](https://opencode.ai/docs/providers/#custom)
+
+For a built-in account sign-in such as ChatGPT or GitHub Copilot, complete the sign-in in OpenCode and select the resulting `auth.json` with `WORK4ME_OPENCODE_AUTH`. Cloud services such as Azure OpenAI, Amazon Bedrock, and Google Vertex AI may need endpoint, region, project, or additional credential settings. Work4Me clears the host environment and runs OpenCode without external plugins, so host-only environment variables, credential files, and plugin-based sign-ins are unavailable inside the runner. [OpenCode provider authentication and cloud setup](https://opencode.ai/docs/providers/)
+
 ### Settings
 
 Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `KEY=VALUE` lines. `WORK4ME_*` environment variables override the file. `serve --runner` overrides `WORK4ME_RUNNER` from either source.
@@ -56,8 +108,10 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 | `WORK4ME_RUNNER` | required unless `--runner` is passed | `fixture`, `git-fixture`, or `opencode` |
 | `WORK4ME_STATE_DIR` | `$XDG_STATE_HOME/work4me` | Database, lock and default socket. Created with mode 0700 |
 | `WORK4ME_SOCKET` | `<state dir>/work4me.sock` | Private daemon socket, mode 0600. Its directory must not be writable by other users |
-| `WORK4ME_ORCHESTRATOR_MODEL`, `WORK4ME_CODING_MODEL` | unset | Optional OpenCode review model and required coding model, respectively |
-| `WORK4ME_OPENCODE_AUTH` | OpenCode's user data directory | Optional credential file for the OpenCode runner |
+| `WORK4ME_CODING_MODEL` | `model` from Work4Me's OpenCode JSON | Coding model in `provider/model` format |
+| `WORK4ME_ORCHESTRATOR_MODEL` | coding model | Review model in `provider/model` format |
+| `WORK4ME_OPENCODE_CONFIG` | `opencode.json` beside `work4me.env`, if present | Provider and model settings for the OpenCode runner |
+| `WORK4ME_OPENCODE_AUTH` | Device's OpenCode `auth.json` when no Work4Me OpenCode JSON is present | Absolute path to an OpenCode credential file |
 | `WORK4ME_NODE_IMAGE` | `node:22-bookworm-slim` | Local Docker image for Node checks |
 | `WORK4ME_MAX_SESSIONS` | `4` | Concurrency ceiling, recorded on each attempt |
 | `WORK4ME_FIXTURE_STEP_DELAY` | `0.05` | Seconds between fixture steps |

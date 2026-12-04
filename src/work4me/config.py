@@ -8,11 +8,12 @@ for the agent runtime and are not interpreted here.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ _KNOWN_KEYS = frozenset(
         "WORK4ME_FIXTURE_STEP_DELAY",
         "WORK4ME_LOG_LEVEL",
         "WORK4ME_OPENCODE_AUTH",
+        "WORK4ME_OPENCODE_CONFIG",
         "WORK4ME_NODE_IMAGE",
     }
 )
@@ -41,6 +43,10 @@ _KNOWN_KEYS = frozenset(
 CONFIG_PATH_KEY = "WORK4ME_CONFIG"
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MODEL_ID = re.compile(r"[^/\s]+/[^\s]+")
+_OPENCODE_CONFIG_KEYS = frozenset({
+    "$schema", "model", "small_model", "provider", "providers", "enabled_providers", "disabled_providers",
+})
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,7 @@ class Settings:
     log_level: str
     opencode_auth: Path | None = None
     node_image: str = "node:22-bookworm-slim"
+    opencode_config: dict[str, Any] | None = field(default=None, repr=False)
 
     @property
     def database_path(self) -> Path:
@@ -78,10 +85,10 @@ class Settings:
                 ("WORK4ME_CODING_MODEL", self.coding_model),
                 ("WORK4ME_ORCHESTRATOR_MODEL", self.orchestrator_model),
             ):
-                if value is not None and not re.fullmatch(r"[^/\s]+/[^\s]+", value):
+                if value is not None and not _MODEL_ID.fullmatch(value):
                     raise ConfigError(f"{key} must use provider/model format")
             if self.coding_model is None:
-                raise ConfigError("WORK4ME_CODING_MODEL is required for the opencode runner")
+                raise ConfigError("Set WORK4ME_CODING_MODEL or set model in Work4Me's opencode.json")
 
     def job_settings(self) -> dict[str, Any]:
         """Effective non-secret settings recorded with each job."""
@@ -230,6 +237,12 @@ def load_settings(
     auth_path = Path(auth).expanduser() if auth else None
     if runner == "opencode" and auth_path is not None and not auth_path.is_absolute():
         raise ConfigError("WORK4ME_OPENCODE_AUTH must be an absolute path")
+    opencode_config = None
+    coding_model = text("WORK4ME_CODING_MODEL")
+    if runner == "opencode":
+        opencode_config = _read_opencode_config(path.parent, text("WORK4ME_OPENCODE_CONFIG"))
+        if coding_model is None and opencode_config is not None:
+            coding_model = opencode_config.get("model")
 
     return Settings(
         config_path=path,
@@ -238,13 +251,40 @@ def load_settings(
         socket_path=socket_path,
         runner=runner,
         orchestrator_model=text("WORK4ME_ORCHESTRATOR_MODEL"),
-        coding_model=text("WORK4ME_CODING_MODEL"),
+        coding_model=coding_model,
         max_sessions=_int(text("WORK4ME_MAX_SESSIONS"), "WORK4ME_MAX_SESSIONS", default=4, minimum=1, maximum=64),
         fixture_step_delay=_float(text("WORK4ME_FIXTURE_STEP_DELAY"), "WORK4ME_FIXTURE_STEP_DELAY", default=0.05),
         log_level=log_level,
         opencode_auth=auth_path,
         node_image=text("WORK4ME_NODE_IMAGE") or "node:22-bookworm-slim",
+        opencode_config=opencode_config,
     )
+
+
+def _read_opencode_config(directory: Path, filename: str | None) -> dict[str, Any] | None:
+    path = directory / (Path(filename).expanduser() if filename else "opencode.json")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if filename is None and not path.is_symlink():
+            return None
+        raise ConfigError(f"OpenCode config file {path} does not exist") from None
+    except (OSError, UnicodeDecodeError):
+        raise ConfigError(f"cannot read OpenCode config file {path} as UTF-8") from None
+
+    try:
+        config = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{path}:{exc.lineno}:{exc.colno}: invalid JSON") from None
+    if not isinstance(config, dict):
+        raise ConfigError(f"{path}: OpenCode config must be a JSON object")
+    unsupported = sorted(config.keys() - _OPENCODE_CONFIG_KEYS)
+    if unsupported:
+        raise ConfigError(f"{path}: unsupported OpenCode config field(s): {', '.join(unsupported)}")
+    for key in ("model", "small_model"):
+        if key in config and (not isinstance(config[key], str) or not _MODEL_ID.fullmatch(config[key])):
+            raise ConfigError(f"{path}: {key} must use provider/model format")
+    return config
 
 
 def _default_state_dir(environ: Mapping[str, str]) -> Path:

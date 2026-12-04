@@ -2,6 +2,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from conftest import git, submit_request
 from work4me.config import load_settings
 from work4me.opencode import OpenCodeExecutor
@@ -10,7 +12,8 @@ from work4me.runner import JobRunner
 from work4me.store import Store
 
 
-def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monkeypatch):
+@pytest.mark.parametrize("profile_mode", ["legacy", "standalone", "standalone-auth"])
+def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monkeypatch, profile_mode):
     for name in ("package.json", "package-lock.json"):
         (repo.path / name).write_text("{}\n")
     git("add", "-A", cwd=repo.path)
@@ -22,21 +25,56 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
     repo.sha = git("rev-parse", "HEAD", cwd=repo.path)
     request = parse_request(submit_request(repo, "opencode-1", testProfile="node-npm", testEnvRef=None,
                                            unit=["npm", "run", "lint"], integration=["npm", "run", "build"]))
-    auth = workdir / "auth.json"
-    auth.write_text("{}")
-    settings = load_settings({
+    global_auth = workdir / "opencode" / "auth.json"
+    global_auth.parent.mkdir()
+    global_auth.write_text('{"openai":{"type":"api","key":"global-key"}}')
+    monkeypatch.setenv("XDG_DATA_HOME", str(workdir))
+    variables = {
         "WORK4ME_RUNNER": "opencode",
-        "WORK4ME_CODING_MODEL": "openai/test-model",
-        "WORK4ME_OPENCODE_AUTH": str(auth),
         "WORK4ME_STATE_DIR": str(workdir),
-    })
+        "XDG_CONFIG_HOME": str(workdir / "config"),
+    }
+    provider_config = {"model": "custom/test-model", "provider": {"custom": {"options": {"apiKey": "test-key"}}}}
+    if profile_mode == "legacy":
+        variables["WORK4ME_CODING_MODEL"] = "openai/test-model"
+    else:
+        config_path = workdir / "opencode.json"
+        config_path.write_text(json.dumps(provider_config))
+        variables["WORK4ME_OPENCODE_CONFIG"] = str(config_path)
+        variables["WORK4ME_ORCHESTRATOR_MODEL"] = "custom/review-model"
+    if profile_mode == "standalone-auth":
+        auth = workdir / "auth.json"
+        auth.write_text('{"custom":{"type":"api","key":"explicit-key"}}')
+        variables["WORK4ME_OPENCODE_AUTH"] = str(auth)
+    settings = load_settings(variables)
+    settings.require_daemon()
     calls = []
     reviews = []
 
     async def execution(*argv, timeout):
         if argv[0] == "bwrap":
             calls.append("agent")
-            if "--bind" in argv[argv.index("/input") + 1:argv.index("/workspace")]:
+            edit = "--bind" in argv[argv.index("/input") + 1:argv.index("/workspace")]
+            profile = Path(argv[argv.index("/profile") - 1])
+            profile_auth = profile / "data/opencode/auth.json"
+            permissions = json.loads(argv[argv.index("OPENCODE_CONFIG_CONTENT") + 1])
+            assert permissions["permission"]["edit"] == ("allow" if edit else "deny")
+            assert permissions["share"] == "disabled"
+            model = argv[argv.index("--model") + 1]
+            if profile_mode == "legacy":
+                assert "OPENCODE_CONFIG" not in argv
+                assert model == "openai/test-model"
+                assert profile_auth.read_text() == global_auth.read_text()
+            else:
+                config_arg = argv[argv.index("OPENCODE_CONFIG") + 1]
+                assert json.loads((profile / Path(config_arg).relative_to("/profile")).read_text()) == provider_config
+                assert model == ("custom/test-model" if edit else "custom/review-model")
+                assert "test-key" not in " ".join(argv)
+                if profile_mode == "standalone-auth":
+                    assert profile_auth.read_text() == auth.read_text()
+                else:
+                    assert not profile_auth.exists()
+            if edit:
                 path = Path(argv[argv.index("/workspace") - 1])
                 if reviews:
                     assert "Read /input/review.md" in argv[-1]

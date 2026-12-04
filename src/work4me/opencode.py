@@ -18,6 +18,8 @@ from .model import DOCUMENT_PATHS, checkpoint_index
 from .runner import AttemptContext, AttemptFailure
 from .store import Claim
 
+_PROFILE_CONFIG = Path("config/opencode/work4me.json")
+
 
 class ProcessTimeout(Exception):
     pass
@@ -107,14 +109,32 @@ class OpenCodeExecutor:
         self._review_model = settings.orchestrator_model or settings.coding_model
         self._image = settings.node_image
         self._state_dir = settings.state_dir
-        default_data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-        self._auth = settings.opencode_auth or default_data / "opencode/auth.json"
+        self._config = settings.opencode_config
+        self._auth = settings.opencode_auth
+        if self._config is None and self._auth is None:
+            default_data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+            self._auth = default_data / "opencode/auth.json"
+
+    def _prepare_profile(self, profile: Path) -> None:
+        profile.mkdir(mode=0o700)
+        if self._config is not None:
+            config_file = profile / _PROFILE_CONFIG
+            config_file.parent.mkdir(parents=True)
+            config_file.write_text(json.dumps(self._config), encoding="utf-8")
+        if self._auth is not None:
+            if not self._auth.is_file():
+                raise AttemptFailure("setup", "OpenCode auth.json was not found. Set WORK4ME_OPENCODE_AUTH.", retryable=True)
+            auth_file = profile / "data/opencode/auth.json"
+            auth_file.parent.mkdir(parents=True)
+            shutil.copyfile(self._auth, auth_file)
 
     async def _agent(self, profile: Path, workspace: Path, inputs: Path, *, edit: bool, prompt: str) -> str:
         binary = shutil.which("opencode")
         if binary is None:
             raise AttemptFailure("setup", "OpenCode must be installed on the daemon PATH", retryable=True)
         environment = _agent_environment(edit)
+        if self._config is not None:
+            environment["OPENCODE_CONFIG"] = str(Path("/profile") / _PROFILE_CONFIG)
         sandbox = [
             "bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--new-session", "--clearenv",
@@ -178,11 +198,7 @@ class OpenCodeExecutor:
         (inputs / "spec.md").write_text(claim.spec_md, encoding="utf-8")
         (inputs / "instructions.md").write_text(claim.prompt or "", encoding="utf-8")
         profile = root / "profile"
-        auth_directory = profile / "data/opencode"
-        auth_directory.mkdir(parents=True)
-        if not self._auth.is_file():
-            raise AttemptFailure("setup", "OpenCode auth.json was not found. Set WORK4ME_OPENCODE_AUTH.", retryable=True)
-        shutil.copyfile(self._auth, auth_directory / "auth.json")
+        self._prepare_profile(profile)
         if checkpoint_index(claim.resume_checkpoint) < checkpoint_index("plan_recorded"):
             ctx.checkpoint("plan", "plan_recorded", "Prepared the submitted plan and specification")
         location = f"--git-dir={local.repository}"
