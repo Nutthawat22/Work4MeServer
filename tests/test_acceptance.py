@@ -120,11 +120,13 @@ def test_git_fixture_preserves_checkout_and_recovers_published_commit(service, a
     request = submit_request(repo, "git-delivery")
     ack = client.call(session, request)
     *_, failed = client.prompt(session, follow(ack["jobId"]))[0]
-    assert failed["state"] == "failed" and failed["checkpoint"] == "tests_passed"
+    # The reviewed change is published before testing, so the taken branch stops the job there.
+    assert failed["state"] == "failed" and failed["checkpoint"] == "feature_integrated"
     assert failed["error"]["kind"] == "git"
+    assert "reviewedCommit" not in failed
     assert git("rev-parse", "work4me/j1", cwd=repo.path) == repo.sha
 
-    # Simulate publication succeeding just before the completion record is written.
+    # Simulate publication succeeding just before it was recorded.
     with sqlite3.connect(env.state_dir / "work4me.db") as db:
         candidate, = db.execute("SELECT value FROM meta WHERE key = 'git_candidate:1'").fetchone()
     git("update-ref", "refs/heads/work4me/j1", candidate, repo.sha, cwd=repo.path)
@@ -133,7 +135,10 @@ def test_git_fixture_preserves_checkout_and_recovers_published_commit(service, a
     client.call(session, retry(ack["jobId"], "git-delivery-retry"))
     *_, result = client.prompt(session, follow(ack["jobId"]))[0]
     assert result["state"] == "complete", result
-    assert result["result"]["commit"] == candidate
+    tested = result["result"]["commit"]
+    assert result["result"]["reviewedCommit"] == result["reviewedCommit"] == candidate
+    assert git("rev-parse", f"{tested}^", cwd=repo.path) == candidate
+    assert git("rev-parse", "work4me/j1", cwd=repo.path) == tested
     assert result["result"]["fixture"] and result["result"]["gitDelivered"]
     assert git("rev-parse", "HEAD", cwd=repo.path) == repo.sha
     assert git("rev-parse", f"{candidate}^", cwd=repo.path) == repo.sha

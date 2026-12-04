@@ -205,6 +205,9 @@ def test_commit_mode_moves_the_worktree_branch(service, acp_clients, workdir, wo
                                   "commits": [{"task": "T-001", "sha": new_head}],
                                   "head": new_head, "uncommitted": False}
     assert result["ac_coverage"] == []  # git-fixture runs no review
+    assert result["review_passed"] is True and result["failed_phase"] is None
+    tested = git("rev-parse", "work4me/j1", cwd=worktree)
+    assert git("rev-parse", f"{tested}^", cwd=worktree) == result["reviewed_commit"]
     record = json.loads(Path(result["implementation_result_path"]).read_text())
     assert record["tasks"][0]["id"] == "T-001" and record["tasks"][0]["status"] == "done"
     assert record["delivered_head"] == new_head and record["job_id"] == result["job_id"]
@@ -267,6 +270,23 @@ def test_failed_job_reports_its_reason(service, acp_clients, workdir, worktree):
     assert stop == "end_turn"
     assert result["outcome"] == "failed" and "failed (test)" in result["error"]
     assert git("rev-parse", "HEAD", cwd=worktree) == head
+    # The change passed review, so it is on Work4Me's branch to read, but not in the worktree.
+    assert result["failed_phase"] == "test" and result["review_passed"] is True
+    assert result["review_branch"] == "work4me/j1"
+    assert git("rev-parse", "work4me/j1", cwd=worktree) == result["reviewed_commit"]
+    assert "passed review and is on branch work4me/j1" in result["error"]
+    assert result["delivery"]["head"] is None
+
+
+def test_failure_before_review_has_no_reviewed_change(service, acp_clients, workdir, worktree):
+    client, _ = _adapter(service, acp_clients, workdir)
+    session, _ = _configure(client, worktree)
+    text = REQUEST + '\nwork4me-fixture: {"failBefore": "feature_integrated", "kind": "review", "retryable": false}\n'
+    _, result = _run(client, session, text)
+    assert result["outcome"] == "failed" and result["failed_phase"] == "review"
+    assert result["review_passed"] is False and result["reviewed_commit"] is None
+    assert "passed review" not in result["error"]
+    assert git("branch", "--list", "work4me/j1", cwd=worktree) == ""
 
 
 def test_daemon_down_is_a_readable_failure(workdir, worktree, acp_clients):

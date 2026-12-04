@@ -188,7 +188,7 @@
     <div class="pair stack section">
       <div class="panel status compact">
         <h2>Available today</h2>
-        <p>The local service checks the Git starting point, saves jobs, streams progress, and supports reconnects, retries, and cancellation. The fixture runners simulate coding and tests. The OpenCode pilot can implement and review one feature, require every acceptance criterion to be covered, run two Node checks in Docker, and publish the passing commit. An ACP adapter lets AI-SDLC (web-sdlc) use Work4Me as its Code stage implementer.</p>
+        <p>The local service checks the Git starting point, saves jobs, streams progress, and supports reconnects, retries, and cancellation. The fixture runners simulate coding and tests. The OpenCode pilot can implement one feature, run Work4Me's own checks after every turn (regenerating the lockfile when dependencies change), review it, require every acceptance criterion to be covered, publish the reviewed commit, and add a tested commit once two Node checks pass in Docker. An ACP adapter lets AI-SDLC (web-sdlc) use Work4Me as its Code stage implementer.</p>
       </div>
       <div class="panel compact">
         <h2>Proposed execution</h2>
@@ -495,16 +495,25 @@ uv --version</code></pre>
           <p>The prompt is AI-SDLC's request in plain text. The adapter sends its approved <code>design/plan.md</code> and <code>requirement/spec.md</code> as the plan and specification, with the whole request as instructions, starting from the worktree's HEAD. Work4Me chooses its own checks: a root <code>work4me.json</code>, or else <code>package.json</code> scripts such as <code>test</code>, <code>build</code>, <code>typecheck</code>, or <code>lint</code>. They are separate from AI-SDLC's Test stage.</p>
         </li>
         <li class="step">
-          <h3>3. Implement, review, and require every acceptance criterion</h3>
-          <p>The review names the criteria the change covers on a <code>COVERED:</code> line. Work4Me does not accept an approval that leaves an AC from the spec uncovered: it sends the missing IDs back to the implementer. That keeps AI-SDLC's <code>every_ac_claimed</code> gate from failing later.</p>
+          <h3>3. Implement and check every turn</h3>
+          <p>After each implementation turn, Work4Me checks the change itself. If <code>package.json</code> changed, it regenerates <code>package-lock.json</code> in the Node container, because the coding agent has no shell. Then it installs the locked dependencies and runs both checks. A failure goes back to the implementer with the command output, in a check-fix turn. Up to 3 check-fix turns per attempt, and they use no review round. If the checks still fail, the job fails with <code>checks</code>.</p>
         </li>
         <li class="step">
-          <h3>4. Deliver into the worktree</h3>
+          <h3>4. Review and require every acceptance criterion</h3>
+          <p>Only a change that passes the checks is reviewed, in up to 3 review rounds. The review names the criteria the change covers on a <code>COVERED:</code> line. Work4Me does not accept an approval that leaves an AC from the spec uncovered: it sends the missing IDs back to the implementer. That keeps AI-SDLC's <code>every_ac_claimed</code> gate from failing later.</p>
+        </li>
+        <li class="step">
+          <h3>5. Publish the reviewed commit, then the tested commit</h3>
+          <p>As soon as the review approves, the reviewed commit goes onto <code>work4me/&lt;jobId&gt;</code> in the project's repository. The final checks then run on that commit in fresh containers. If they pass, an empty commit recording the passed commands goes on top. If they fail, the job fails with <code>test</code>, and the branch keeps the reviewed change for a person to read.</p>
+        </li>
+        <li class="step">
+          <h3>6. Deliver into the worktree</h3>
           <p>In <code>commit</code> mode, the worktree's branch moves to one new commit, <code>&lt;ticket&gt; T-001: &lt;title&gt;</code>, with the tested tree and a clean worktree. In <code>working_tree</code> mode, the change is applied uncommitted. Changes carried over from a failed attempt go into the same commit.</p>
         </li>
         <li class="step">
-          <h3>5. Report status</h3>
+          <h3>7. Report status</h3>
           <p>AI-SDLC polls <code>work4me/job/status</code>. <code>outcome</code> is <code>passed</code> only after review, both checks, and delivery. The status also carries <code>delivery</code> (mode, branch, commits, head, uncommitted), the task <code>T-001</code> with its files, and <code>ac_coverage</code> already in <code>code_manifest.json</code> form. The same record is saved under <code>~/.local/state/work4me/ai-sdlc/</code>.</p>
+          <p>A failure says where it happened. <code>failed_phase</code> is <code>checks</code>, <code>review</code>, <code>test</code>, or a setup kind. <code>review_passed</code>, <code>reviewed_commit</code>, and <code>review_branch</code> show whether a reviewed change exists and where to find it. A failed job never changes the worktree.</p>
         </li>
       </ol>
       <p class="rule compact"><strong>Stopping.</strong> An ACP <code>session/cancel</code>, SIGTERM from <code>acp_run stop</code>, a closed stdin, and the configured deadline all cancel the Work4Me job. Nothing is delivered and the worktree stays as it was.</p>
@@ -541,7 +550,7 @@ uv --version</code></pre>
             <li>Node/npm projects with a lockfile only. Other projects are refused at configure, and the stage goes to a person.</li>
             <li>One task, <code>T-001</code>, and one commit per Code attempt.</li>
             <li>The commit also adds <code>.e2e/implement/plan.md</code> and <code>spec.md</code>, Work4Me's record of the request.</li>
-            <li>A full AI-SDLC pipeline run with the activated provider has not been recorded yet.</li>
+            <li>Real AI-SDLC runs (LOCAL-13 to LOCAL-15) reached Work4Me end to end, but none passed review before the check loop existed. LOCAL-15 covered all 41 ACs and failed on a lockfile the agent could not regenerate, which Work4Me now does itself.</li>
           </ul>
         </div>
       </div>

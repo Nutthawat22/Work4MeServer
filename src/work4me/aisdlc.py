@@ -329,6 +329,7 @@ class AiSdlcBridge(AcpBridge):
             "implementation_result_path": None,
             "delivery": {"mode": None, "branch": None, "commits": [], "head": None, "uncommitted": None},
             "tasks": [], "ac_coverage": [], "checks": None, "lint": "not_run", "unit_tests": None,
+            "failed_phase": None, "review_passed": False, "reviewed_commit": None, "review_branch": None,
             "updated_at": None,
         }
 
@@ -438,11 +439,18 @@ class AiSdlcBridge(AcpBridge):
             await self._cancel_job(job, "failed", "stopped before the AI-SDLC deadline")
             self._say(session, f"Work4Me job {job.job_id} stopped before the deadline")
             return
+        reviewed = snapshot.get("reviewedCommit")
+        review = {"review_passed": isinstance(reviewed, str), "reviewed_commit": reviewed,
+                  "review_branch": snapshot.get("branch") if isinstance(reviewed, str) else None}
         if snapshot["state"] != "complete":
             error = snapshot.get("error") or {}
-            reason = f"Work4Me job {job.job_id} failed ({error.get('kind', 'unknown')}): {error.get('message', '')}"
+            kind = error.get("kind", "unknown")
+            reason = f"Work4Me job {job.job_id} failed ({kind}): {error.get('message', '')}"
+            if review["review_passed"]:
+                reason += (f". The change passed review and is on branch {review['review_branch']} at {reviewed}; "
+                           "it was not delivered to the worktree")
             self._update(job, status="done", phase=snapshot.get("stage"), outcome="failed", error=reason,
-                         message=reason)
+                         message=reason, failed_phase=kind, **review)
             self._say(session, reason)
             return
         result = snapshot.get("result") or {}
@@ -463,7 +471,7 @@ class AiSdlcBridge(AcpBridge):
         self._update(job, status="done", phase="deliver", outcome="passed", error=None,
                      message=f"Delivered Work4Me job {job.job_id} at {delivery['head']}",
                      implementation_result_path=str(path), delivery=delivery, tasks=record["tasks"],
-                     ac_coverage=record["ac_coverage"], unit_tests=None)
+                     ac_coverage=record["ac_coverage"], unit_tests=None, **review)
         self._say(session, f"Delivered Work4Me job {job.job_id}: {delivery['mode']} at {delivery['head']}")
 
     async def _call(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -516,7 +524,8 @@ class AiSdlcBridge(AcpBridge):
                 "commits": [c["sha"] for c in delivery["commits"]], "files": files}
         return {
             "schema_version": 1, "provider": "work4me", "session_id": job.session_id, "job_id": job.job_id,
-            "outcome": "passed", "base_commit": base.head, "tested_commit": candidate,
+            "outcome": "passed", "base_commit": base.head, "reviewed_commit": result.get("reviewedCommit"),
+            "tested_commit": candidate, "work4me_branch": result.get("branch"),
             "delivered_head": delivery["head"], "delivery": delivery, "tasks": [task],
             "ac_coverage": [{"ac_id": c, "tasks": [TASK_ID], "files": files} for c in criteria],
             "ac_coverage_source": "work4me_review" if isinstance(covered, list) else None,

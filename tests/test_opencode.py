@@ -97,10 +97,16 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             return 0, json.dumps({"type": "text", "part": {"text": output}}).encode(), b""
         if argv[1] == "image":
             return 0, b"sha256:image", b""
+        mount = argv[argv.index("--mount") + 1]
+        where = Path(mount.removeprefix("type=bind,src=").removesuffix(",dst=/workspace"))
         if "ci" in argv:
-            mount = argv[argv.index("--mount") + 1]
-            dependencies = Path(mount.removeprefix("type=bind,src=").removesuffix(",dst=/workspace"))
-            (dependencies / "node_modules").mkdir()
+            (where / "node_modules").mkdir()
+            calls.append("ci")
+            return 0, b"", b""
+        if where.name.startswith("check-"):
+            # Work4Me's checks after each implementation turn pass.
+            calls.append(f"check-{argv[-1]}")
+            return 0, b"", b""
         if argv[-1] == "build" and calls.count("build") == 0:
             calls.append("build")
             return 1, b"", b""
@@ -122,26 +128,35 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             assert failed["state"] == "failed"
             assert failed["checkpoint"] == "candidate_committed"
             assert failed["error"]["kind"] == "test"
-            assert git("branch", "--list", "work4me/j1", cwd=repo.path) == ""
             candidate = store.git_candidate(1)
+            # The reviewed change is on the branch even though the tests failed.
+            assert failed["reviewedCommit"] == candidate
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == candidate
 
             store.accept_retry(parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": "repair"}), "retry")
             await runner._run_attempt(store.claim_next(metadata))
             final = store.snapshot(1)
             assert final["state"] == "complete", final
-            assert final["result"]["commit"] == candidate
+            tested = final["result"]["commit"]
+            assert final["result"]["reviewedCommit"] == candidate
+            assert final["result"]["testedCommit"] == tested != candidate
+            assert git("rev-parse", f"{tested}^", cwd=repo.path) == candidate
+            assert git("rev-parse", f"{tested}^{{tree}}", cwd=repo.path) == git("rev-parse", f"{candidate}^{{tree}}", cwd=repo.path)
+            assert "Work4Me tests passed for j1" in git("log", "-1", "--format=%B", tested, cwd=repo.path)
             assert final["result"]["fixture"] is False
             assert final["result"]["acCoverage"] == ["AC-1", "AC-2", "AC-3"]
             assert "COVERED:" in argv_prompts[-1] and "not implemented" in argv_prompts[-1]
             review = (workdir / "j1-attempt-1-review.md").read_text()
             assert "COVERED: AC-1, AC-2, AC-3" in review
-            assert git("rev-parse", "work4me/j1", cwd=repo.path) == candidate
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == tested
             assert git("rev-parse", "HEAD", cwd=repo.path) == repo.sha
             assert git("branch", "--list", "work4me/j1", cwd=original) == ""
             assert git("show", "work4me/j1:feature.txt", cwd=repo.path) == "implemented"
             assert calls.count("agent") == 6
             assert seen_note == [True]
             assert calls.count("lint") == calls.count("build") == 2
+            assert calls.count("check-lint") == calls.count("check-build") == 3
+            assert "already ran `npm run lint` and `npm run build`" in argv_prompts[-1]
         finally:
             store.close()
 

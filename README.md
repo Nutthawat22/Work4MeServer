@@ -6,7 +6,7 @@ External agents and pipelines can load [SKILL.md](SKILL.md) for the ACP contract
 
 ## Status
 
-The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds one coding session, a separate review, and real command execution in Node containers before branch delivery.
+The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds a coding session, Work4Me's own checks after every implementation turn, a separate review, and real command execution in Node containers before branch delivery.
 
 ## Run
 
@@ -88,7 +88,18 @@ For a portable setup, put both files in a directory of your choice and run `work
 
 When no Work4Me OpenCode JSON file is present, `WORK4ME_CODING_MODEL` selects the model and Work4Me uses the device's OpenCode `auth.json` unless you specify `WORK4ME_OPENCODE_AUTH`. With a Work4Me OpenCode JSON file, the runner uses the configured provider settings and any explicitly selected credential file.
 
-Use `"testProfile": "node-npm"` with a root `package.json` and `package-lock.json`. The pilot installs locked dependencies with lifecycle scripts disabled, then runs the two submitted commands in fresh containers without network access. Set `WORK4ME_NODE_IMAGE` to override the local Node image. The pilot uses one implementation session at a time and can revise rejected changes twice before testing. It requires a checkout without symbolic links. A retry reuses the reviewed candidate and reruns both checks if the previous attempt failed during testing.
+Use `"testProfile": "node-npm"` with a root `package.json` and `package-lock.json`. The pilot installs locked dependencies with lifecycle scripts disabled, then runs the two submitted commands in fresh containers without network access. Set `WORK4ME_NODE_IMAGE` to override the local Node image. The pilot uses one implementation session at a time. It requires a checkout without symbolic links.
+
+After every implementation turn, Work4Me checks the staged change itself before anyone reviews it:
+
+1. If `package.json` or `package-lock.json` changed, it regenerates `package-lock.json` with `npm install --package-lock-only --ignore-scripts` in the Node container. The coding agent has no shell, so it edits only `package.json` to add a dependency.
+2. It installs the locked dependencies and runs the two submitted commands, the same way the final tests do.
+3. If a command fails, its output goes back to the implementer in a check-fix turn. Check-fix turns have their own limit of 3 per attempt and use no review round. If the checks still fail, the attempt fails with error kind `checks`.
+4. A change that passes the checks goes to review. There are 3 review rounds per attempt. A rejection goes back to the implementer, and the attempt fails with error kind `review` after the third.
+
+The state folder keeps the last review and check report as `<jobId>-attempt-<n>-review.md` and `<jobId>-attempt-<n>-checks.md`.
+
+Once the review approves, Work4Me publishes the reviewed commit to `work4me/<jobId>` right away, before the final tests. If the final tests pass, it adds a second, empty commit on top that records the passed commands, and the branch moves to it. If they fail, the attempt fails with error kind `test` and the branch keeps the reviewed commit, so the change is still there to read. A retry reuses the reviewed commit and reruns both checks.
 
 Configure your ACP client with `work4me` as the executable and `acp` as its argument. Use the installed executable's full path if the client has a different `PATH`. The client launches this command and communicates over stdin and stdout.
 
@@ -139,7 +150,7 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 
 ## Protocol
 
-Set `repository` to the absolute path where you want the result branch to appear. Work4Me creates its own isolated checkouts for implementation and testing, then publishes `work4me/<jobId>` back into the submitted repository after the checks pass. Your active checkout stays in place. Each independent clone has its own branches.
+Set `repository` to the absolute path where you want the result branch to appear. Work4Me creates its own isolated checkouts for implementation and testing, then publishes `work4me/<jobId>` back into the submitted repository. With the `opencode` runner, the branch gets the reviewed commit as soon as the review approves, and a second commit once the final checks pass. Your active checkout stays in place. Each independent clone has its own branches.
 
 The caller sends one JSON object as the text of a `session/prompt`. The five operations are:
 
@@ -159,7 +170,7 @@ Every reply payload arrives as an `agent_message_chunk`, and its text is one JSO
 
 - `event`: one persisted job event, sent only by `follow`. Deduplicate events by `(jobId, seq)`.
 - `ack`: the reply to `submit` or `retry`. It carries `jobId`, `attempt`, `cursor` and `duplicate`. `cursor` is the sequence number of the acceptance event. `state` is the job's current state.
-- `job`: a status snapshot. `follow` ends with one, described below.
+- `job`: a status snapshot. `follow` ends with one, described below. Once a change has passed review and is on the branch, the snapshot carries `reviewedCommit`, even when the job later fails in testing. A completed result has `commit` (the branch head, the tested commit), `reviewedCommit` and `testedCommit`.
 - `error`: a request failed, with a `code` and `message`. No job state changed, except for `outcome_unknown`. That code means the connection dropped after the request was sent, so a `submit` or `retry` may have been applied. Repeat it with the same `requestId` to get the result. `service_unavailable` means the daemon could not be reached and nothing was sent.
 
 The turn then ends with `stopReason: "end_turn"`. A `session/cancel` sent during `follow` ends the subscription and the turn ends with `cancelled`. The job keeps running.
@@ -178,7 +189,7 @@ work4me-fixture: {"failBefore": "tests_passed", "kind": "setup", "retryable": tr
 
 ## Use as the AI-SDLC Code implementer
 
-[`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) is a skill folder for AI-SDLC's external Code stage. Its launcher `bin/work4me-acp` runs `work4me ai-sdlc-acp`. That ACP agent accepts AI-SDLC's configure and status extension methods and its plain-text request. It submits one job, then puts the tested commit into the Code worktree. In `commit` mode, the worktree's branch moves to one new commit. In `working_tree` mode, the change is applied uncommitted. `session/cancel`, SIGTERM, a closed stdin, and AI-SDLC's deadline all cancel the job.
+[`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) is a skill folder for AI-SDLC's external Code stage. Its launcher `bin/work4me-acp` runs `work4me ai-sdlc-acp`. That ACP agent accepts AI-SDLC's configure and status extension methods and its plain-text request. It submits one job, then puts the tested commit into the Code worktree. A job that fails after review leaves its reviewed change on `work4me/<jobId>` in the project's repository but delivers nothing to the worktree, and the status says so in `failed_phase`, `review_passed`, `reviewed_commit` and `review_branch`. In `commit` mode, the worktree's branch moves to one new commit. In `working_tree` mode, the change is applied uncommitted. `session/cancel`, SIGTERM, a closed stdin, and AI-SDLC's deadline all cancel the job.
 
 Work4Me chooses its own checks. A root `work4me.json` such as `{"unit": ["npm", "test"], "integration": ["npm", "run", "build"]}` sets them per project. Otherwise they come from `package.json` scripts: `test:unit`, `test`, `typecheck`, `lint` or `build` for unit, and `test:integration`, `build`, `typecheck`, `lint` or `test` for integration, preferring a different script for each. The result record is written under `${XDG_STATE_HOME:-$HOME/.local/state}/work4me/ai-sdlc/`.
 

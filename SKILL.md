@@ -37,7 +37,7 @@ Choose inputs that match the daemon's runner.
 | --- | --- |
 | `fixture` | Simulated coding, checks, and delivery |
 | `git-fixture` | Real branch with a document-only commit and simulated checks |
-| `opencode` | Reviewed source changes and a branch published after both submitted checks pass |
+| `opencode` | Reviewed source changes. The branch gets the reviewed commit after review, then a tested commit on top after both submitted checks pass |
 
 Set `repository` to the absolute local checkout where the result branch should appear. Confirm the intended revision with `git -C "$repo" rev-parse --verify '<ref>^{commit}'` and send the full SHA as `baseCommit`. Work4Me isolates implementation and testing itself and delivers back to the submitted repository.
 
@@ -79,7 +79,7 @@ Each line is a separate Work4Me prompt. Substitute the ID returned by `submit`.
 {"version":1,"op":"cancel","jobId":"j1"}
 ```
 
-For real delivery, require a terminal `job` snapshot with `state: "complete"` and a result with `gitDelivered: true` and `fixture: false`. Verify that `git -C "$repo" rev-parse --verify "refs/heads/$branch"` equals the returned commit. For a Git fixture, `gitDelivered: true` still identifies a real branch, and `fixture: true` identifies simulated checks.
+For real delivery, require a terminal `job` snapshot with `state: "complete"` and a result with `gitDelivered: true` and `fixture: false`. Verify that `git -C "$repo" rev-parse --verify "refs/heads/$branch"` equals the returned commit. With the `opencode` runner, that commit is the tested commit, whose parent is `reviewedCommit`. A failed snapshot that carries `reviewedCommit` means the change passed review and the branch holds it, but the job failed later, usually in testing (error kind `test`). Error kind `checks` means Work4Me's own checks kept failing before review, and `review` means the review never approved. For a Git fixture, `gitDelivered: true` still identifies a real branch, and `fixture: true` identifies simulated checks.
 
 For AI-SDLC's Code stage, use the separate skill folder [`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) instead of this raw protocol.
 

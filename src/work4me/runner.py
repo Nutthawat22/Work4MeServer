@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
-from .git_delivery import GitDeliveryError, build_candidate, publish_candidate
+from .git_delivery import GitDeliveryError, build_candidate, publish_candidate, publish_tested
 from .model import CHECKPOINTS, DOCUMENT_PATHS, STAGES, checkpoint_index
 from .store import Claim, StaleAttempt, Store
 
@@ -75,6 +75,12 @@ class AttemptContext:
 
     def record_git_candidate(self, commit: str) -> None:
         self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, commit)
+
+    def reviewed_commit(self) -> str | None:
+        return self._store.reviewed_commit(self.claim.job_no)
+
+    def record_reviewed_commit(self, commit: str) -> None:
+        self._store.record_reviewed_commit(self.claim.job_no, self.claim.attempt, commit)
 
 
 class Executor(Protocol):
@@ -301,7 +307,11 @@ class FixtureExecutor:
                 raise AttemptFailure(directive.kind, directive.message, retryable=directive.retryable, stage=stage)
             if self._deliver_git and target == "candidate_committed":
                 try:
-                    await ctx.ensure_git_candidate()
+                    # Like the OpenCode runner: the reviewed change is on the branch before testing.
+                    candidate = await ctx.ensure_git_candidate()
+                    if ctx.reviewed_commit() != candidate:
+                        await publish_candidate(ctx.claim, candidate)
+                        ctx.record_reviewed_commit(candidate)
                 except GitDeliveryError as exc:
                     raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
             if target == "delivery_verified":
@@ -316,10 +326,13 @@ class FixtureExecutor:
                 if self._deliver_git:
                     try:
                         candidate = await ctx.ensure_git_candidate()
-                        await publish_candidate(ctx.claim, candidate)
+                        if ctx.reviewed_commit() != candidate:
+                            await publish_candidate(ctx.claim, candidate)
+                            ctx.record_reviewed_commit(candidate)
+                        tested = await publish_tested(ctx.claim, candidate, f"Work4Me fixture tests passed for {ctx.job_id}\n")
                     except GitDeliveryError as exc:
                         raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
-                    result.update(commit=candidate, gitDelivered=True)
+                    result.update(commit=tested, reviewedCommit=candidate, testedCommit=tested, gitDelivered=True)
                     ctx.complete(result, f"Published {ctx.claim.result_branch} with fixture documents and simulated tests")
                 else:
                     ctx.complete(result, f"Delivered {ctx.claim.result_branch} (fixture result; no Git changes)")
