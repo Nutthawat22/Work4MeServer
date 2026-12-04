@@ -18,7 +18,7 @@ Work4Me installs with [uv](https://docs.astral.sh/uv/). Install it as your own u
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Without `curl`, use `wget -qO- https://astral.sh/uv/install.sh | sh`. Open a new terminal, or run `source "$HOME/.local/bin/env"`, then check that it works:
+Without `curl`, use `wget -qO- https://astral.sh/uv/install.sh | sh`. Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` in the current one, then check that it works:
 
 ```sh
 uv --version

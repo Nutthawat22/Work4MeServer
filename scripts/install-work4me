@@ -6,13 +6,13 @@ set -eu
 if ! command -v uv >/dev/null 2>&1; then
     if [ -x "$HOME/.local/bin/uv" ]; then
         printf '%s\n' 'uv is installed in ~/.local/bin but that folder is not on PATH.' \
-            'Run: source "$HOME/.local/bin/env"   (or open a new terminal), then run this script again.' >&2
+            'Run: export PATH="$HOME/.local/bin:$PATH"   (or open a new terminal), then run this script again.' >&2
     else
         printf '%s\n' 'uv is not installed. Install it as your own user (not with sudo):' \
             '' \
             '  curl -LsSf https://astral.sh/uv/install.sh | sh' \
             '' \
-            'Then open a new terminal (or run: source "$HOME/.local/bin/env") and run this script again.' \
+            'Then open a new terminal (or run: export PATH="$HOME/.local/bin:$PATH") and run this script again.' \
             'See "Install uv" in README.md for details.' >&2
     fi
     exit 1
