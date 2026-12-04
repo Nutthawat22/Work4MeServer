@@ -155,8 +155,10 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             assert calls.count("agent") == 6
             assert seen_note == [True]
             assert calls.count("lint") == calls.count("build") == 2
-            assert calls.count("check-lint") == calls.count("check-build") == 3
-            assert "already ran `npm run lint` and `npm run build`" in argv_prompts[-1]
+            # Checks run once, only after the review approved every criterion; the retry reuses their result.
+            assert calls.count("check-lint") == calls.count("check-build") == 1
+            assert calls.index("check-lint") > len(calls) - 1 - calls[::-1].index("agent")
+            assert "runs `npm run lint` and `npm run build` itself" in argv_prompts[-1]
         finally:
             store.close()
 

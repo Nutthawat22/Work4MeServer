@@ -6,7 +6,7 @@ External agents and pipelines can load [SKILL.md](SKILL.md) for the ACP contract
 
 ## Status
 
-The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds a coding session, Work4Me's own checks after every implementation turn, a separate review, and real command execution in Node containers before branch delivery.
+The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds a coding session, a separate review of every acceptance criterion, then Work4Me's own checks and real command execution in Node containers before branch delivery.
 
 ## Run
 
@@ -90,16 +90,14 @@ When no Work4Me OpenCode JSON file is present, `WORK4ME_CODING_MODEL` selects th
 
 Use `"testProfile": "node-npm"` with a root `package.json` and `package-lock.json`. The pilot installs locked dependencies with lifecycle scripts disabled, then runs the two submitted commands in fresh containers without network access. Set `WORK4ME_NODE_IMAGE` to override the local Node image. The pilot uses one implementation session at a time. It requires a checkout without symbolic links.
 
-After every implementation turn, Work4Me checks the staged change itself before anyone reviews it:
+A job runs in this order. Testing starts only after the review has approved every acceptance criterion.
 
-1. If `package.json` or `package-lock.json` changed, it regenerates `package-lock.json` with `npm install --package-lock-only --ignore-scripts` in the Node container. The coding agent has no shell, so it edits only `package.json` to add a dependency.
-2. It installs the locked dependencies and runs the two submitted commands, the same way the final tests do.
-3. If a command fails, its output goes back to the implementer in a check-fix turn. Check-fix turns have their own limit of 3 per attempt and use no review round. If the checks still fail, the attempt fails with error kind `checks`.
-4. A change that passes the checks goes to review. There are 3 review rounds per attempt. A rejection goes back to the implementer, and the attempt fails with error kind `review` after the third.
+1. **Implement and check acceptance criteria.** The implementer edits the checkout, then a separate read-only review checks the staged change against the plan and every AC in the spec. A rejection, or an approval that leaves an AC uncovered, goes back to the implementer. There are 3 review rounds per attempt. After the third rejection the attempt fails with error kind `review` and nothing is published.
+2. **Commit the reviewed change.** Work4Me publishes the approved change to `work4me/<jobId>` as commit 1.
+3. **Test.** On a checkout of commit 1, Work4Me regenerates `package-lock.json` if `package.json` changed (the coding agent has no shell, so it edits only `package.json`). If npm cannot resolve peer dependencies, it retries with `--legacy-peer-deps` and says so in the check report. Then it installs the locked dependencies and runs the two submitted commands. A failure goes back to the implementer with the output in a check-fix turn, up to 3 per attempt. If the checks still fail, the attempt fails with error kind `checks`. Once they pass, the final tests run both commands again in fresh checkouts. A failure there is error kind `test`.
+4. **Commit the tested change.** When the final tests pass, `work4me/<jobId>` moves to commit 2 on top of commit 1. Commit 2 holds the regenerated lock file and any check fixes, or is an empty commit recording the passed tests when nothing changed.
 
-The state folder keeps the last review and check report as `<jobId>-attempt-<n>-review.md` and `<jobId>-attempt-<n>-checks.md`.
-
-Once the review approves, Work4Me publishes the reviewed commit to `work4me/<jobId>` right away, before the final tests. If the final tests pass, it adds a second, empty commit on top that records the passed commands, and the branch moves to it. If they fail, the attempt fails with error kind `test` and the branch keeps the reviewed commit, so the change is still there to read. A retry reuses the reviewed commit and reruns both checks.
+If testing fails, `work4me/<jobId>` keeps commit 1 for a person to read. A retry starts testing from commit 1 without implementing or reviewing again. The state folder keeps the last review and check report as `<jobId>-attempt-<n>-review.md` and `<jobId>-attempt-<n>-checks.md`. Each OpenCode session may run for up to 60 minutes.
 
 Configure your ACP client with `work4me` as the executable and `acp` as its argument. Use the installed executable's full path if the client has a different `PATH`. The client launches this command and communicates over stdin and stdout.
 

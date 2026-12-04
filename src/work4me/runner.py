@@ -329,7 +329,8 @@ class FixtureExecutor:
                         if ctx.reviewed_commit() != candidate:
                             await publish_candidate(ctx.claim, candidate)
                             ctx.record_reviewed_commit(candidate)
-                        tested = await publish_tested(ctx.claim, candidate, f"Work4Me fixture tests passed for {ctx.job_id}\n")
+                        tested = await publish_tested(ctx.claim, candidate, candidate,
+                                                      f"Work4Me fixture tests passed for {ctx.job_id}\n")
                     except GitDeliveryError as exc:
                         raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
                     result.update(commit=tested, reviewedCommit=candidate, testedCommit=tested, gitDelivered=True)

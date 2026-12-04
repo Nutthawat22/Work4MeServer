@@ -188,7 +188,7 @@
     <div class="pair stack section">
       <div class="panel status compact">
         <h2>Available today</h2>
-        <p>The local service checks the Git starting point, saves jobs, streams progress, and supports reconnects, retries, and cancellation. The fixture runners simulate coding and tests. The OpenCode pilot can implement one feature, run Work4Me's own checks after every turn (regenerating the lockfile when dependencies change), review it, require every acceptance criterion to be covered, publish the reviewed commit, and add a tested commit once two Node checks pass in Docker. An ACP adapter lets AI-SDLC (web-sdlc) use Work4Me as its Code stage implementer.</p>
+        <p>The local service checks the Git starting point, saves jobs, streams progress, and supports reconnects, retries, and cancellation. The fixture runners simulate coding and tests. The OpenCode pilot can implement one feature, review it until every acceptance criterion is covered, publish the reviewed commit, then regenerate the lockfile, run two Node checks in Docker with check-fix turns, and add the tested commit. An ACP adapter lets AI-SDLC (web-sdlc) use Work4Me as its Code stage implementer.</p>
       </div>
       <div class="panel compact">
         <h2>Proposed execution</h2>
@@ -495,16 +495,16 @@ uv --version</code></pre>
           <p>The prompt is AI-SDLC's request in plain text. The adapter sends its approved <code>design/plan.md</code> and <code>requirement/spec.md</code> as the plan and specification, with the whole request as instructions, starting from the worktree's HEAD. Work4Me chooses its own checks: a root <code>work4me.json</code>, or else <code>package.json</code> scripts such as <code>test</code>, <code>build</code>, <code>typecheck</code>, or <code>lint</code>. They are separate from AI-SDLC's Test stage.</p>
         </li>
         <li class="step">
-          <h3>3. Implement and check every turn</h3>
-          <p>After each implementation turn, Work4Me checks the change itself. If <code>package.json</code> changed, it regenerates <code>package-lock.json</code> in the Node container, because the coding agent has no shell. Then it installs the locked dependencies and runs both checks. A failure goes back to the implementer with the command output, in a check-fix turn. Up to 3 check-fix turns per attempt, and they use no review round. If the checks still fail, the job fails with <code>checks</code>.</p>
+          <h3>3. Implement and check every acceptance criterion</h3>
+          <p>The implementer edits the checkout, then a separate read-only review checks the change against the plan and every AC in the spec, in up to 3 review rounds. The review names the criteria the change covers on a <code>COVERED:</code> line. Work4Me does not accept an approval that leaves an AC uncovered: it sends the missing IDs back to the implementer. That keeps AI-SDLC's <code>every_ac_claimed</code> gate from failing later. Nothing is tested until every AC is approved.</p>
         </li>
         <li class="step">
-          <h3>4. Review and require every acceptance criterion</h3>
-          <p>Only a change that passes the checks is reviewed, in up to 3 review rounds. The review names the criteria the change covers on a <code>COVERED:</code> line. Work4Me does not accept an approval that leaves an AC from the spec uncovered: it sends the missing IDs back to the implementer. That keeps AI-SDLC's <code>every_ac_claimed</code> gate from failing later.</p>
+          <h3>4. Commit the reviewed change</h3>
+          <p>The approved change goes onto <code>work4me/&lt;jobId&gt;</code> in the project's repository as commit 1, before any testing.</p>
         </li>
         <li class="step">
-          <h3>5. Publish the reviewed commit, then the tested commit</h3>
-          <p>As soon as the review approves, the reviewed commit goes onto <code>work4me/&lt;jobId&gt;</code> in the project's repository. The final checks then run on that commit in fresh containers. If they pass, an empty commit recording the passed commands goes on top. If they fail, the job fails with <code>test</code>, and the branch keeps the reviewed change for a person to read.</p>
+          <h3>5. Test, then commit the tested change</h3>
+          <p>On a checkout of commit 1, Work4Me regenerates <code>package-lock.json</code> if <code>package.json</code> changed, retrying with <code>--legacy-peer-deps</code> when npm cannot resolve peer dependencies. It installs the locked dependencies and runs both checks. A failure goes back to the implementer with the command output, in up to 3 check-fix turns. Then the final tests run in fresh checkouts. When they pass, commit 2 goes on top with the lock file and any fixes. If testing fails, the job fails with <code>checks</code> or <code>test</code> and the branch keeps commit 1.</p>
         </li>
         <li class="step">
           <h3>6. Deliver into the worktree</h3>
