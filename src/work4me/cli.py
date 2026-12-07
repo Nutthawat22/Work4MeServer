@@ -1,15 +1,33 @@
-"""Command line: `work4me serve` runs the daemon, `work4me acp` runs the ACP stdio bridge."""
+"""Command line: `work4me serve` runs the daemon, `work4me acp` runs the ACP stdio bridge,
+`work4me ai-sdlc-acp` runs the ACP agent that AI-SDLC's Code stage drives."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
+import pwd
 import sys
 from pathlib import Path
 
 from . import __version__
 from .config import RUNNERS, load_bridge_settings, load_settings
 from .errors import ConfigError
+
+
+def use_account_home(environ: dict[str, str] | None = None) -> str | None:
+    """Point HOME at this account's home directory; return the replaced value, if any.
+
+    AI-SDLC starts the adapter with a sandbox HOME for its agent sessions. The
+    daemon's settings file and socket live under the account's real home.
+    """
+    environ = os.environ if environ is None else environ  # type: ignore[assignment]
+    account_home = pwd.getpwuid(os.getuid()).pw_dir
+    previous = environ.get("HOME")
+    if previous == account_home:
+        return None
+    environ["HOME"] = account_home
+    return previous
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -22,7 +40,26 @@ def main(argv: list[str] | None = None) -> int:
     acp = commands.add_parser("acp", help="run the ACP stdio bridge")
     acp.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
     acp.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
+    init = commands.add_parser("init", help="create the settings files from templates (never replaces them)")
+    init.add_argument("--config", type=Path, help="settings file to create (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
+    aisdlc = commands.add_parser("ai-sdlc-acp", help="run the ACP agent for AI-SDLC's external Code stage")
+    aisdlc.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
+    aisdlc.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
     args = parser.parse_args(argv)
+
+    if args.command == "init":
+        from .init_config import init_config
+
+        try:
+            results = init_config(args.config)
+        except OSError as exc:
+            print(f"work4me: cannot create the settings files: {exc}", file=sys.stderr)
+            return 1
+        for path, created in results:
+            print(f"{'created' if created else 'kept existing'} {path}")
+        return 0
+
+    replaced_home = use_account_home() if args.command == "ai-sdlc-acp" else None
 
     try:
         if args.command == "serve":
@@ -42,6 +79,16 @@ def main(argv: list[str] | None = None) -> int:
         from .server import run_daemon
 
         return run_daemon(settings)
+
+    if args.command == "ai-sdlc-acp":
+        from .aisdlc import run_ai_sdlc_bridge
+
+        log = logging.getLogger("work4me.aisdlc")
+        if replaced_home is not None:
+            log.info("HOME was %s; using the account's home %s instead", replaced_home, os.environ["HOME"])
+        log.info("using the work4me daemon at %s", bridge.socket_path)
+
+        return run_ai_sdlc_bridge(bridge.socket_path)
 
     from .acp import run_bridge
 

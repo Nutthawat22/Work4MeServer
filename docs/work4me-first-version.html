@@ -180,6 +180,7 @@
         <a href="#workflow" id="tab-workflow">Workflow</a>
         <a href="#amr-run" id="tab-amr-run">AMR run log</a>
         <a href="#integration" id="tab-integration">External integration</a>
+        <a href="#ai-sdlc" id="tab-ai-sdlc">AI-SDLC Code stage</a>
       </nav>
     </header>
 
@@ -187,7 +188,7 @@
     <div class="pair stack section">
       <div class="panel status compact">
         <h2>Available today</h2>
-        <p>The local service checks the Git starting point, saves jobs, streams progress, and supports reconnects and retries. The fixture runners simulate coding and tests. The OpenCode pilot can implement and review one feature, run two Node checks in Docker, and publish the passing commit.</p>
+        <p>The local service checks the Git starting point, saves jobs, streams progress, and supports reconnects, retries, and cancellation. The fixture runners simulate coding and tests. The OpenCode pilot can implement one feature, review it until every acceptance criterion is covered, publish the reviewed commit, then regenerate the lockfile, run two Node checks in Docker with check-fix turns, and add the tested commit. An ACP adapter lets AI-SDLC (web-sdlc) use Work4Me as its Code stage implementer.</p>
       </div>
       <div class="panel compact">
         <h2>Proposed execution</h2>
@@ -318,6 +319,7 @@
           <p>A failed job reports the stage, cause, and whether it can be retried. A retry uses the same job ID, starts a new attempt, and resumes from the saved checkpoint. After a restart, queued jobs resume and interrupted attempts are marked failed and retryable.</p>
         </div>
       </div>
+      <p class="rule compact"><strong>Cancel a job.</strong> <code>cancel</code> stops a queued or running job, including its OpenCode sessions and Docker checks. The attempt fails with error kind <code>cancelled</code> and stays retryable. A finished job is returned unchanged.</p>
       <p class="rule compact"><strong>Planned recovery example.</strong> If delivery is interrupted after both suites pass, Work4Me verifies the saved commit and test records, checks which workspaces are still open, and resumes cleanup.</p>
       <p class="rule compact"><strong>Planned release check.</strong> From a clean checkout, switch to the returned branch and verify that its commit matches the receipt and both passing suite records.</p>
     </section>
@@ -404,10 +406,16 @@
       <p class="section-note">An agent with an Agent Client Protocol (ACP) client can send these job requests as prompts. A pipeline can start the same bridge as a child process and exchange JSON-RPC messages over its stdin and stdout.</p>
 
       <div class="panel protocol compact">
-        <h3>1. Start the service and connect</h3>
-        <p>Install once from the Work4Me checkout with <code>./scripts/install-work4me</code>. Start the service and leave it running.</p>
+        <h3>1. Install, start the service, and connect</h3>
+        <p>Work4Me installs with <a href="https://docs.astral.sh/uv/">uv</a>. Install uv as your own user, not with <code>sudo</code>, then open a new terminal or add <code>~/.local/bin</code> to <code>PATH</code> and check <code>uv --version</code>. If the command is not found, run <code>uv tool update-shell</code>. uv downloads Python 3.12 or newer itself when the system Python is older.</p>
+        <pre><code>curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="&#36;HOME/.local/bin:&#36;PATH"
+uv --version</code></pre>
+        <p>Then install Work4Me once from its checkout. The installer creates commented <code>work4me.env</code> and <code>opencode.json</code> templates in <code>~/.config/work4me/</code> without replacing existing files. It checks the OpenCode prerequisites (OpenCode, Bubblewrap, Docker, Git, and the <code>node:22-bookworm-slim</code> image) and prints the remaining steps.</p>
+        <pre><code>./scripts/install-work4me</code></pre>
+        <p>To try the protocol without an AI model, start a fixture service and leave it running. Use <code>--runner git-fixture</code> against a test repo to publish a real document-only commit.</p>
         <pre><code>work4me serve --runner fixture</code></pre>
-        <p>Use <code>--runner git-fixture</code> against a test repo to publish a real document-only commit. Neither fixture runner needs an AI model.</p>
+        <p>For real work, put your model and API key in <code>~/.config/work4me/opencode.json</code> and run <code>work4me serve</code>. The template selects the <code>opencode</code> runner. The service refuses to start while the template's placeholder key is still there.</p>
         <p>Configure the ACP client to launch <code>work4me acp</code>. Use the installer’s absolute executable path if the client has a different <code>PATH</code>. Both processes run on the same host and under the same user. Their default socket is <code>&#36;{XDG_STATE_HOME:-&#36;HOME/.local/state}/work4me/work4me.sock</code>. For a custom socket, set <code>WORK4ME_SOCKET</code> on the service and pass <code>--socket /absolute/path/to/work4me.sock</code> to the bridge.</p>
       </div>
 
@@ -436,10 +444,12 @@
         <p>Send each operation as a separate prompt. Replace <code>j1</code> with the ID from the acknowledgment.</p>
         <pre><code id="example-operations">{"version":1,"op":"status","jobId":"j1"}
 {"version":1,"op":"follow","jobId":"j1","afterSeq":0}
-{"version":1,"op":"retry","jobId":"j1","requestId":"billing-retry-001"}</code></pre>
+{"version":1,"op":"retry","jobId":"j1","requestId":"billing-retry-001"}
+{"version":1,"op":"cancel","jobId":"j1"}</code></pre>
         <ul>
           <li><strong>Status</strong> returns a <code>job</code> snapshot. <strong>Follow</strong> streams <code>event</code> updates and ends with a <code>job</code> snapshot for the watched attempt. Use <code>afterSeq: 0</code> for all history or the last processed <code>seq</code> to resume. Deduplicate by <code>(jobId, seq)</code>.</li>
           <li><strong>Retry</strong> a failed job with <code>retryable: true</code> using a fresh request ID. Save the new attempt and follow again. If the snapshot includes <code>supersededByAttempt</code>, follow from its cursor to watch the newer attempt.</li>
+          <li><strong>Cancel</strong> a queued or running job. The reply is the terminal snapshot with error kind <code>cancelled</code>. The job can be retried later.</li>
           <li><strong>Recover a lost acknowledgment</strong> by resending the identical <code>submit</code> or <code>retry</code> with the same request ID. <code>outcome_unknown</code> means the service may have applied it. <code>service_unavailable</code> means the bridge could not reach the service.</li>
           <li><strong>Read the final job state</strong> for the outcome. A failed snapshot includes the error, stage, checkpoint, and retryability. <code>result.fixture: true</code> means the test outcomes are simulated. <code>result.gitDelivered: true</code> confirms a real local branch for the document commit.</li>
         </ul>
@@ -453,8 +463,97 @@
 {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/absolute/path/to/billing","mcpServers":[]}}
 {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"&lt;sessionId from reply&gt;","prompt":[{"type":"text","text":"{\"version\":1,\"op\":\"status\",\"jobId\":\"j1\"}"}]}}</code></pre>
         <p>For each <code>session/update</code> notification with <code>params.update.sessionUpdate == "agent_message_chunk"</code>, JSON-decode <code>params.update.content.text</code> to read the Work4Me payload. Handle protocol errors in the JSON-RPC <code>error</code> field and job request errors as payloads with <code>type: "error"</code>. The prompt response’s <code>stopReason: "end_turn"</code> only marks the end of the prompt. Check the job payload for success or failure.</p>
-        <p>To stop watching, send the <code>session/cancel</code> notification with the session ID or close the bridge. The job keeps running. A new bridge and session can follow it using the saved job ID and event sequence.</p>
+        <p>To stop watching, send the <code>session/cancel</code> notification with the session ID or close the bridge. The job keeps running. A new bridge and session can follow it using the saved job ID and event sequence. To stop the job itself, send <code>cancel</code>.</p>
       </details>
+    </section>
+
+    <section class="section tab-panel" id="ai-sdlc" aria-labelledby="ai-sdlc-title">
+      <h2 id="ai-sdlc-title">Work4Me as the AI-SDLC Code implementer</h2>
+      <p class="section-note">AI-SDLC (web-sdlc) can hand its Code stage to Work4Me as an external agent. AI-SDLC needs no changes. Work4Me ships a skill folder that AI-SDLC registers and an ACP adapter that speaks AI-SDLC's contract.</p>
+
+      <figure class="section" aria-labelledby="ai-sdlc-route-title">
+        <figcaption>
+          <h3 id="ai-sdlc-route-title">Who talks to whom</h3>
+          <p class="section-note compact">The worker starts the adapter for each Code attempt. The adapter turns AI-SDLC's request into one Work4Me job.</p>
+        </figcaption>
+        <ol class="route">
+          <li class="node"><strong>AI-SDLC worker</strong><small><code>acp_run</code>, its ACP client</small></li>
+          <li class="connection" aria-hidden="true">↔</li>
+          <li class="node"><strong>bin/work4me-acp</strong><small>Runs <code>work4me ai-sdlc-acp</code> from the skill folder</small></li>
+          <li class="connection" aria-hidden="true">↔</li>
+          <li class="node"><strong>Work4Me service</strong><small>Implements, reviews, checks, and publishes a tested commit</small></li>
+        </ol>
+      </figure>
+
+      <ol class="steps section">
+        <li class="step">
+          <h3>1. Configure</h3>
+          <p>AI-SDLC calls <code>work4me/session/configure</code> with the Code worktree, the delivery mode (<code>commit</code> or <code>working_tree</code>), its branch <code>ai/&lt;ticket&gt;</code>, the ticket as commit prefix, the deadline, and <code>continueWorktree</code> on a retry. Work4Me refuses with a readable reason when it cannot honour a value: another branch, uncommitted changes without <code>continueWorktree</code>, a deadline under two minutes away, or a project without <code>package.json</code> and <code>package-lock.json</code>.</p>
+        </li>
+        <li class="step">
+          <h3>2. Submit the approved request</h3>
+          <p>The prompt is AI-SDLC's request in plain text. The adapter sends its approved <code>design/plan.md</code> and <code>requirement/spec.md</code> as the plan and specification, with the whole request as instructions, starting from the worktree's HEAD. Work4Me chooses its own checks: a root <code>work4me.json</code>, or else <code>package.json</code> scripts such as <code>test</code>, <code>build</code>, <code>typecheck</code>, or <code>lint</code>. They are separate from AI-SDLC's Test stage.</p>
+        </li>
+        <li class="step">
+          <h3>3. Implement and check every acceptance criterion</h3>
+          <p>The implementer edits the checkout, then a separate read-only review checks the change against the plan and every AC in the spec, in up to 3 review rounds. The review names the criteria the change covers on a <code>COVERED:</code> line. Work4Me does not accept an approval that leaves an AC uncovered: it sends the missing IDs back to the implementer. That keeps AI-SDLC's <code>every_ac_claimed</code> gate from failing later. Nothing is tested until every AC is approved.</p>
+        </li>
+        <li class="step">
+          <h3>4. Commit the reviewed change</h3>
+          <p>The approved change goes onto <code>work4me/&lt;jobId&gt;</code> in the project's repository as commit 1, before any testing.</p>
+        </li>
+        <li class="step">
+          <h3>5. Test, then commit the tested change</h3>
+          <p>On a checkout of commit 1, Work4Me regenerates <code>package-lock.json</code> if <code>package.json</code> changed, retrying with <code>--legacy-peer-deps</code> when npm cannot resolve peer dependencies. It installs the locked dependencies and runs both checks. A failure goes back to the implementer with the command output, in up to 3 check-fix turns. Then the final tests run in fresh checkouts. When they pass, commit 2 goes on top with the lock file and any fixes. If testing fails, the job fails with <code>checks</code> or <code>test</code> and the branch keeps commit 1.</p>
+        </li>
+        <li class="step">
+          <h3>6. Deliver into the worktree</h3>
+          <p>In <code>commit</code> mode, the worktree's branch moves to one new commit, <code>&lt;ticket&gt; T-001: &lt;title&gt;</code>, with the tested tree and a clean worktree. In <code>working_tree</code> mode, the change is applied uncommitted. Changes carried over from a failed attempt go into the same commit.</p>
+        </li>
+        <li class="step">
+          <h3>7. Report status</h3>
+          <p>AI-SDLC polls <code>work4me/job/status</code>. <code>outcome</code> is <code>passed</code> only after review, both checks, and delivery. The status also carries <code>delivery</code> (mode, branch, commits, head, uncommitted), the task <code>T-001</code> with its files, and <code>ac_coverage</code> already in <code>code_manifest.json</code> form. The same record is saved under <code>~/.local/state/work4me/ai-sdlc/</code>.</p>
+          <p>A failure says where it happened. <code>failed_phase</code> is <code>checks</code>, <code>review</code>, <code>test</code>, or a setup kind. <code>review_passed</code>, <code>reviewed_commit</code>, and <code>review_branch</code> show whether a reviewed change exists and where to find it. A failed job never changes the worktree.</p>
+        </li>
+      </ol>
+      <p class="rule compact"><strong>Stopping.</strong> An ACP <code>session/cancel</code>, SIGTERM from <code>acp_run stop</code>, a closed stdin, and the configured deadline all cancel the Work4Me job. Nothing is delivered and the worktree stays as it was.</p>
+
+      <div class="panel protocol compact section">
+        <h3>Set it up</h3>
+        <ol>
+          <li>Install uv and Work4Me as described under <a href="#integration">External integration</a>, put your key in <code>~/.config/work4me/opencode.json</code>, and keep <code>work4me serve</code> running as the same OS user as AI-SDLC. The adapter finds the service through <code>~/.config/work4me/work4me.env</code>, so set any custom <code>WORK4ME_SOCKET</code> there.</li>
+          <li>Register the skill folder in <code>~/.config/ai-sdlc/external_agents.yaml</code>. The installer prints this block with your checkout's path.</li>
+        </ol>
+        <pre><code>providers:
+  work4me:
+    skill_dir: "/absolute/path/to/Work4MeServer/ai-sdlc-provider"
+    bind: git
+    roles: [implementer]</code></pre>
+        <ol start="3">
+          <li>Run <code>ai-sdlc agents show work4me</code> and activate it with the preview digest it prints: <code>ai-sdlc agents activate work4me --digest &lt;digest&gt;</code>.</li>
+          <li>Set <code>agent_plugin: work4me</code> on the <code>implementer</code> profile in <code>~/.config/ai-sdlc/stage_profiles.yaml</code>.</li>
+        </ol>
+        <p>The activation covers only <code>ai-sdlc-provider/</code>, so Work4Me source changes need no reactivation. Changing a file in that folder does.</p>
+      </div>
+
+      <div class="pair stack section">
+        <div class="panel status compact">
+          <h3>Verified on December 4, 2026</h3>
+          <ul>
+            <li>AI-SDLC's own <code>acp_run</code> drove the launcher end to end. The host's server check, configure, and status polling worked, and <code>acp_run stop</code> cancelled the job.</li>
+            <li>A real OpenCode run on a small Node project took about 22 seconds: review approved with AC-1 and AC-2 covered, <code>npm test</code> passed in Docker, and <code>ai/LOCAL-T</code> moved to one clean commit with <code>outcome: passed</code>.</li>
+          </ul>
+        </div>
+        <div class="panel compact">
+          <h3>Limits</h3>
+          <ul>
+            <li>Node/npm projects with a lockfile only. Other projects are refused at configure, and the stage goes to a person.</li>
+            <li>One task, <code>T-001</code>, and one commit per Code attempt.</li>
+            <li>The commit also adds <code>.e2e/implement/plan.md</code> and <code>spec.md</code>, Work4Me's record of the request.</li>
+            <li>Real AI-SDLC runs (LOCAL-13 to LOCAL-15) reached Work4Me end to end, but none passed review before the check loop existed. LOCAL-15 covered all 41 ACs and failed on a lockfile the agent could not regenerate, which Work4Me now does itself.</li>
+          </ul>
+        </div>
+      </div>
     </section>
   </main>
   <script>

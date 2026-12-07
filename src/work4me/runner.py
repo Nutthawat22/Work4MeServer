@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
-from .git_delivery import GitDeliveryError, build_candidate, publish_candidate
+from .git_delivery import GitDeliveryError, build_candidate, publish_candidate, publish_tested
 from .model import CHECKPOINTS, DOCUMENT_PATHS, STAGES, checkpoint_index
 from .store import Claim, StaleAttempt, Store
 
@@ -76,6 +76,12 @@ class AttemptContext:
     def record_git_candidate(self, commit: str) -> None:
         self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, commit)
 
+    def reviewed_commit(self) -> str | None:
+        return self._store.reviewed_commit(self.claim.job_no)
+
+    def record_reviewed_commit(self, commit: str) -> None:
+        self._store.record_reviewed_commit(self.claim.job_no, self.claim.attempt, commit)
+
 
 class Executor(Protocol):
     async def run(self, ctx: AttemptContext) -> None: ...
@@ -97,9 +103,19 @@ class JobRunner:
         self._poll = poll_interval
         self._max_backoff = max_backoff
         self._wake = asyncio.Event()
+        self._current: tuple[int, asyncio.Task[None]] | None = None
+        self._cancel_requested: int | None = None
 
     def wake(self) -> None:
         self._wake.set()
+
+    def request_cancel(self, job_no: int) -> bool:
+        """Stop the executor of `job_no` if it is the running attempt. The attempt then fails as cancelled."""
+        if self._current is None or self._current[0] != job_no or self._current[1].done():
+            return False
+        self._cancel_requested = job_no
+        self._current[1].cancel()
+        return True
 
     async def _persist(self, what: str, write: Callable[[], T]) -> T:
         """Run a store write, retrying database errors (locked, I/O, full) with backoff.
@@ -130,20 +146,35 @@ class JobRunner:
 
     async def _run_attempt(self, claim: Claim) -> None:
         ctx = AttemptContext(self._store, claim)
+        self._cancel_requested = None
         log.info("%s attempt %d started after %s", claim.job_id, claim.attempt, claim.resume_checkpoint)
         try:
             runner = claim.settings.get("runner")
             if claim.admitted_runner != runner and "opencode" in (claim.admitted_runner, runner):
                 raise AttemptFailure("setup", f"Restart the daemon with the job's runner ({claim.admitted_runner})",
                                      retryable=True)
-            await self._executor.run(ctx)
+            execution = asyncio.create_task(self._executor.run(ctx), name=f"work4me-{claim.job_id}")
+            self._current = (claim.job_no, execution)
+            try:
+                await execution
+            finally:
+                self._current = None
         except asyncio.CancelledError:
-            # Shutdown. Startup reconciliation fails the attempt at its last checkpoint.
-            raise
+            current = asyncio.current_task()
+            if self._cancel_requested != claim.job_no or (current is not None and current.cancelling()):
+                # Shutdown. Startup reconciliation fails the attempt at its last checkpoint.
+                raise
+            self._cancel_requested = None
+            await self._fail(ctx, "cancelled", "Cancelled by the caller", True, None)
+            return
         except StaleAttempt as exc:
             log.warning("%s: %s", claim.job_id, exc)
             return
         except AttemptFailure as failure:
+            if self._cancel_requested == claim.job_no:
+                self._cancel_requested = None
+                await self._fail(ctx, "cancelled", f"Cancelled by the caller ({failure.message})", True, None)
+                return
             await self._fail(ctx, failure.kind, failure.message, failure.retryable, failure.stage)
             return
         except Exception as exc:
@@ -276,7 +307,11 @@ class FixtureExecutor:
                 raise AttemptFailure(directive.kind, directive.message, retryable=directive.retryable, stage=stage)
             if self._deliver_git and target == "candidate_committed":
                 try:
-                    await ctx.ensure_git_candidate()
+                    # Like the OpenCode runner: the reviewed change is on the branch before testing.
+                    candidate = await ctx.ensure_git_candidate()
+                    if ctx.reviewed_commit() != candidate:
+                        await publish_candidate(ctx.claim, candidate)
+                        ctx.record_reviewed_commit(candidate)
                 except GitDeliveryError as exc:
                     raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
             if target == "delivery_verified":
@@ -291,10 +326,14 @@ class FixtureExecutor:
                 if self._deliver_git:
                     try:
                         candidate = await ctx.ensure_git_candidate()
-                        await publish_candidate(ctx.claim, candidate)
+                        if ctx.reviewed_commit() != candidate:
+                            await publish_candidate(ctx.claim, candidate)
+                            ctx.record_reviewed_commit(candidate)
+                        tested = await publish_tested(ctx.claim, candidate, candidate,
+                                                      f"Work4Me fixture tests passed for {ctx.job_id}\n")
                     except GitDeliveryError as exc:
                         raise AttemptFailure("git", str(exc), retryable=True, stage=stage) from exc
-                    result.update(commit=candidate, gitDelivered=True)
+                    result.update(commit=tested, reviewedCommit=candidate, testedCommit=tested, gitDelivered=True)
                     ctx.complete(result, f"Published {ctx.claim.result_branch} with fixture documents and simulated tests")
                 else:
                     ctx.complete(result, f"Delivered {ctx.claim.result_branch} (fixture result; no Git changes)")

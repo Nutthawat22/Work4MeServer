@@ -2,21 +2,41 @@
 
 Work4Me is designed to take a pinned commit, a plan and a specification, and return a local branch whose commit passed review and both test suites. See the [design](docs/work4me-v2-design.md) and the [architecture](docs/work4me-v2-architecture.md).
 
-External agents and pipelines can load [SKILL.md](SKILL.md) for the ACP contract and job workflow against a running daemon.
+External agents and pipelines that drive the daemon directly can load [skills/work4me/SKILL.md](skills/work4me/SKILL.md) for the ACP contract and job workflow. AI-SDLC uses the separate [`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) skill instead, described under "Use as the AI-SDLC Code implementer".
 
 ## Status
 
-The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds one coding session, a separate review, and real command execution in Node containers before branch delivery.
+The daemon, ACP bridge, and SQLite job store are implemented. The `fixture` runner simulates every stage. The opt-in `git-fixture` publishes a real document-only commit and simulates coding and tests. The `opencode` pilot adds a coding session, a separate review of every acceptance criterion, then Work4Me's own checks and real command execution in Node containers before branch delivery.
 
 ## Run
 
-On Linux with `uv`, Python 3.12 or newer, and Git, run the installer once from the project directory.
+### Install uv
+
+Work4Me installs with [uv](https://docs.astral.sh/uv/). Install it as your own user, not with `sudo`, so it lands in `~/.local/bin`:
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Without `curl`, use `wget -qO- https://astral.sh/uv/install.sh | sh`. Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` in the current one, then check that it works:
+
+```sh
+uv --version
+```
+
+If the command is not found, `~/.local/bin` is not on your `PATH`. Run `uv tool update-shell` and open a new terminal. You don't need to install Python separately: when the system Python is older than 3.12, uv downloads a suitable one for Work4Me. Avoid the distribution's `uv` package or `pip install uv` into the system Python; they are often outdated or end up off `PATH`. Update uv later with `uv self update`. For other installation methods, see the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+
+### Install Work4Me
+
+On Linux with uv and Git, run the installer once from the project directory.
 
 ```sh
 ./scripts/install-work4me
 ```
 
 The installer prints the executable's full path. It installs from this checkout in editable mode, so source changes take effect the next time you launch the command. Keep the checkout in place while using the installed command.
+
+It also runs `work4me init`, which creates `work4me.env` and `opencode.json` in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/` from commented templates, with mode 0600. It never replaces an existing file, so you can run the installer again after an update. It then checks the `opencode` runner's prerequisites and prints the remaining steps, including the AI-SDLC registration for this checkout. The template's `opencode.json` holds a placeholder API key, and the daemon refuses to start until you replace it or remove `apiKey` and set `WORK4ME_OPENCODE_AUTH`. Run `work4me init --config /path/to/work4me.env` to create the files somewhere else.
 
 Start the daemon from any directory and leave it running. Press Ctrl+C to stop it.
 
@@ -30,7 +50,7 @@ Neither fixture runner needs a model provider.
 
 ### Run with OpenCode
 
-The pilot needs OpenCode on the daemon's PATH, Bubblewrap, and Docker. To give your installation its own provider settings, create these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`.
+The pilot needs OpenCode on the daemon's PATH, Bubblewrap, and Docker. The installer creates these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`; edit them to give your installation its own provider settings.
 
 `work4me.env`
 
@@ -68,7 +88,16 @@ For a portable setup, put both files in a directory of your choice and run `work
 
 When no Work4Me OpenCode JSON file is present, `WORK4ME_CODING_MODEL` selects the model and Work4Me uses the device's OpenCode `auth.json` unless you specify `WORK4ME_OPENCODE_AUTH`. With a Work4Me OpenCode JSON file, the runner uses the configured provider settings and any explicitly selected credential file.
 
-Use `"testProfile": "node-npm"` with a root `package.json` and `package-lock.json`. The pilot installs locked dependencies with lifecycle scripts disabled, then runs the two submitted commands in fresh containers without network access. Set `WORK4ME_NODE_IMAGE` to override the local Node image. The pilot uses one implementation session at a time and can revise rejected changes twice before testing. It requires a checkout without symbolic links. A retry reuses the reviewed candidate and reruns both checks if the previous attempt failed during testing.
+Use `"testProfile": "node-npm"` with a root `package.json` and `package-lock.json`. The pilot installs locked dependencies with lifecycle scripts disabled, then runs the two submitted commands in fresh containers without network access. Set `WORK4ME_NODE_IMAGE` to override the local Node image. The pilot uses one implementation session at a time. It requires a checkout without symbolic links.
+
+A job runs in this order. Testing starts only after the review has approved every acceptance criterion.
+
+1. **Implement and check acceptance criteria.** The implementer edits the checkout, then a separate read-only review checks the staged change against the plan and every AC in the spec. The AC check passes when the review's `COVERED:` line names every AC in the spec, even if the reviewer rejects the change for other reasons, such as how the tests are written. Those other findings stay in the review file, in the committed `.e2e/implement/` record, and in the result's `reviewVerdict` and `reviewFile`. A review that leaves any AC uncovered goes back to the implementer, even if it approves. A spec without AC IDs needs the reviewer's approval. There are 3 review rounds per attempt. If an AC is still uncovered after the third, the attempt fails with error kind `review` and nothing is published.
+2. **Commit the reviewed change.** Work4Me publishes the approved change to `work4me/<jobId>` as commit 1.
+3. **Test.** On a checkout of commit 1, Work4Me regenerates `package-lock.json` if `package.json` changed (the coding agent has no shell, so it edits only `package.json`). If npm cannot resolve peer dependencies, it retries with `--legacy-peer-deps` and says so in the check report. Then it installs the locked dependencies and runs the two submitted commands. A failure goes back to the implementer with the output in a check-fix turn, up to 3 per attempt. If the checks still fail, the attempt fails with error kind `checks`. Once they pass, the final tests run both commands again in fresh checkouts. A failure there is error kind `test`.
+4. **Commit the tested change.** When the final tests pass, `work4me/<jobId>` moves to commit 2 on top of commit 1. Commit 2 holds the regenerated lock file and any check fixes, or is an empty commit recording the passed tests when nothing changed.
+
+If testing fails, `work4me/<jobId>` keeps commit 1 for a person to read. A retry starts testing from commit 1 without implementing or reviewing again. The state folder keeps the last review and check report as `<jobId>-attempt-<n>-review.md` and `<jobId>-attempt-<n>-checks.md`. Each OpenCode session may run for up to 60 minutes.
 
 Configure your ACP client with `work4me` as the executable and `acp` as its argument. Use the installed executable's full path if the client has a different `PATH`. The client launches this command and communicates over stdin and stdout.
 
@@ -119,9 +148,9 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 
 ## Protocol
 
-Set `repository` to the absolute path where you want the result branch to appear. Work4Me creates its own isolated checkouts for implementation and testing, then publishes `work4me/<jobId>` back into the submitted repository after the checks pass. Your active checkout stays in place. Each independent clone has its own branches.
+Set `repository` to the absolute path where you want the result branch to appear. Work4Me creates its own isolated checkouts for implementation and testing, then publishes `work4me/<jobId>` back into the submitted repository. With the `opencode` runner, the branch gets the reviewed commit as soon as the review approves, and a second commit once the final checks pass. Your active checkout stays in place. Each independent clone has its own branches.
 
-The caller sends one JSON object as the text of a `session/prompt`. The four operations are:
+The caller sends one JSON object as the text of a `session/prompt`. The five operations are:
 
 ```json
 {"version": 1, "op": "submit", "requestId": "…", "repository": "/abs/path", "baseCommit": "<full sha>",
@@ -130,13 +159,16 @@ The caller sends one JSON object as the text of a `session/prompt`. The four ope
 {"version": 1, "op": "status", "jobId": "j1"}
 {"version": 1, "op": "follow", "jobId": "j1", "afterSeq": 0}
 {"version": 1, "op": "retry", "requestId": "…", "jobId": "j1"}
+{"version": 1, "op": "cancel", "jobId": "j1"}
 ```
+
+`cancel` stops a queued or running job. It replies with the job snapshot once the job is terminal. The attempt fails with error kind `cancelled` and stays retryable. A job that has already finished is returned unchanged.
 
 Every reply payload arrives as an `agent_message_chunk`, and its text is one JSON object followed by a newline. A `type` field identifies the payload:
 
 - `event`: one persisted job event, sent only by `follow`. Deduplicate events by `(jobId, seq)`.
 - `ack`: the reply to `submit` or `retry`. It carries `jobId`, `attempt`, `cursor` and `duplicate`. `cursor` is the sequence number of the acceptance event. `state` is the job's current state.
-- `job`: a status snapshot. `follow` ends with one, described below.
+- `job`: a status snapshot. `follow` ends with one, described below. Once a change has passed review and is on the branch, the snapshot carries `reviewedCommit`, even when the job later fails in testing. A completed result has `commit` (the branch head, the tested commit), `reviewedCommit` and `testedCommit`.
 - `error`: a request failed, with a `code` and `message`. No job state changed, except for `outcome_unknown`. That code means the connection dropped after the request was sent, so a `submit` or `retry` may have been applied. Repeat it with the same `requestId` to get the result. `service_unavailable` means the daemon could not be reached and nothing was sent.
 
 The turn then ends with `stopReason: "end_turn"`. A `session/cancel` sent during `follow` ends the subscription and the turn ends with `cancelled`. The job keeps running.
@@ -152,6 +184,27 @@ For tests, a job's `prompt` can contain a line like this:
 ```text
 work4me-fixture: {"failBefore": "tests_passed", "kind": "setup", "retryable": true, "attempts": [1], "stepDelay": 0.1}
 ```
+
+## Use as the AI-SDLC Code implementer
+
+[`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) is a skill folder for AI-SDLC's external Code stage. Its launcher `bin/work4me-acp` runs `work4me ai-sdlc-acp`. That ACP agent accepts AI-SDLC's configure and status extension methods and its plain-text request. It submits one job, then puts the tested commit into the Code worktree. A job that fails after review leaves its reviewed change on `work4me/<jobId>` in the project's repository but delivers nothing to the worktree, and the status says so in `failed_phase`, `review_passed`, `reviewed_commit` and `review_branch`. In `commit` mode, the worktree's branch moves to one new commit. In `working_tree` mode, the change is applied uncommitted. `session/cancel`, SIGTERM, a closed stdin, and AI-SDLC's deadline all cancel the job.
+
+Work4Me chooses its own checks. A root `work4me.json` such as `{"unit": ["npm", "test"], "integration": ["npm", "run", "build"]}` sets them per project. Otherwise they come from `package.json` scripts: `test:unit`, `test`, `typecheck`, `lint` or `build` for unit, and `test:integration`, `build`, `typecheck`, `lint` or `test` for integration, preferring a different script for each. The result record is written under `${XDG_STATE_HOME:-$HOME/.local/state}/work4me/ai-sdlc/`.
+
+1. Run `./scripts/install-work4me`, fill in `opencode.json`, and keep `work4me serve` running with the `opencode` runner, as the same OS user as AI-SDLC. AI-SDLC launches the agent with only `HOME`, `PATH` and a few other variables. Keep the daemon on its default socket, or set `WORK4ME_SOCKET` in `~/.config/work4me/work4me.env`, which the agent also reads.
+2. Register the folder in `~/.config/ai-sdlc/external_agents.yaml`, then propose and activate it with `ai-sdlc agents`:
+
+   ```yaml
+   providers:
+     work4me:
+       skill_dir: "/absolute/path/to/Work4MeServer/ai-sdlc-provider"
+       bind: git
+       roles: [implementer]
+   ```
+
+3. Set `agent_plugin: work4me` on the `implementer` profile in `~/.config/ai-sdlc/stage_profiles.yaml`.
+
+The activation covers only this folder, so Work4Me source changes need no reactivation. Changing a file in `ai-sdlc-provider/` does.
 
 ## Test
 

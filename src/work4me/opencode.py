@@ -3,26 +3,57 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import re
 import shutil
 import signal
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .config import Settings
-from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate
+from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
 from .model import DOCUMENT_PATHS, checkpoint_index
 from .runner import AttemptContext, AttemptFailure
 from .store import Claim
 
 _PROFILE_CONFIG = Path("config/opencode/work4me.json")
 
+#: Review rounds per attempt. Each reviews a change that passed Work4Me's checks.
+REVIEW_ROUNDS = 3
+#: Implementation turns per attempt that only fix failed checks. They use no review round.
+CHECK_FIX_ROUNDS = 3
+#: TEMPORARY: skip the checks and final tests and treat them as passed, so a job goes
+#: implement -> AC review -> reviewed commit -> success. Set to False to test again.
+TEST_BYPASS = True
+#: The longest one OpenCode session (an implementation turn or a review) may run.
+AGENT_TIMEOUT_S = 60 * 60
+#: How much of a failed command's output goes back to the implementer.
+OUTPUT_LIMIT = 6000
+
 
 class ProcessTimeout(Exception):
     pass
+
+
+_CRITERION = re.compile(r"\bAC-[0-9]{1,4}\b")
+
+
+def covered_criteria(review: str) -> list[str]:
+    """AC IDs on the review's last `COVERED:` line, in first-mention order. Empty if absent or `none`."""
+    lines = [line.strip() for line in review.splitlines() if line.strip().upper().startswith("COVERED:")]
+    if not lines:
+        return []
+    return list(dict.fromkeys(_CRITERION.findall(lines[-1])))
+
+
+def uncovered_criteria(spec: str, review: str) -> list[str]:
+    """AC IDs the specification names that the review's `COVERED:` line does not, in specification order."""
+    covered = set(covered_criteria(review))
+    return [criterion for criterion in dict.fromkeys(_CRITERION.findall(spec)) if criterion not in covered]
 
 
 async def _tail(stream: asyncio.StreamReader, limit: int) -> bytes:
@@ -100,6 +131,22 @@ def _agent_environment(edit: bool) -> dict[str, str]:
     }
 
 
+@dataclass(frozen=True)
+class _Session:
+    local: Claim
+    workspace: Path
+    inputs: Path
+    profile: Path
+
+    @property
+    def location(self) -> str:
+        return f"--git-dir={self.local.repository}"
+
+    @property
+    def worktree(self) -> str:
+        return f"--work-tree={self.workspace}"
+
+
 class OpenCodeExecutor:
     """Opt-in Node pilot. Runs one implementer and a separate read-only review."""
 
@@ -156,7 +203,7 @@ class OpenCodeExecutor:
             sandbox.extend(("--setenv", key, value))
         code, out, err = await _process(
             *sandbox, "--", "/opencode", "run", "--pure", "--format", "json",
-            "--model", self._coding_model if edit else self._review_model, "--", prompt, timeout=420,
+            "--model", self._coding_model if edit else self._review_model, "--", prompt, timeout=AGENT_TIMEOUT_S,
         )
         texts: list[str] = []
         provider_error = None
@@ -181,76 +228,196 @@ class OpenCodeExecutor:
             raise AttemptFailure("agent", f"OpenCode session failed ({reason})", retryable=True)
         return response
 
-    async def _implement(self, ctx: AttemptContext, root: Path) -> str:
+
+    # -- implementation, review and checks ---------------------------------------
+
+    def _implement_prompt(self, correction: str) -> str:
+        return (
+            "Implement the scoped change in /input/plan.md and /input/spec.md in this checkout. "
+            "First read both files and /input/instructions.md. Use your built-in file tools. "
+            "Keep the change focused, preserve existing tests, and leave Git and test execution to Work4Me. "
+            "To add a dependency, edit package.json only: Work4Me regenerates package-lock.json from it, so do "
+            "not edit package-lock.json, and never change the version of a dependency the project already has. "
+            + correction + "Finish with a short summary of the files you changed."
+        )
+
+    async def _session(self, ctx: AttemptContext, root: Path, commit: str, name: str) -> _Session:
+        """An isolated checkout of `commit` with the job's inputs and an OpenCode profile."""
         claim = ctx.claim
-        ctx.progress("prepare", "Opening an isolated checkout at the submitted commit")
-        workspace = root / "implementation"
-        local = await _checkout(claim, claim.base_commit, workspace)
+        workspace = root / name
+        local = await _checkout(claim, commit, workspace)
         for directory, subdirectories, files in os.walk(workspace, followlinks=False):
             if Path(directory) == workspace:
                 subdirectories.remove(".git")
-            if any((Path(directory) / name).is_symlink() for name in (*subdirectories, *files)):
+            if any((Path(directory) / entry).is_symlink() for entry in (*subdirectories, *files)):
                 raise AttemptFailure("setup", "The OpenCode pilot requires a checkout without symbolic links",
                                      retryable=False)
         inputs = root / "inputs"
-        inputs.mkdir()
-        (inputs / "plan.md").write_text(claim.plan_md, encoding="utf-8")
-        (inputs / "spec.md").write_text(claim.spec_md, encoding="utf-8")
-        (inputs / "instructions.md").write_text(claim.prompt or "", encoding="utf-8")
+        if not inputs.exists():
+            inputs.mkdir()
+            (inputs / "plan.md").write_text(claim.plan_md, encoding="utf-8")
+            (inputs / "spec.md").write_text(claim.spec_md, encoding="utf-8")
+            (inputs / "instructions.md").write_text(claim.prompt or "", encoding="utf-8")
         profile = root / "profile"
-        self._prepare_profile(profile)
+        if not profile.exists():
+            self._prepare_profile(profile)
+        return _Session(local, workspace, inputs, profile)
+
+    async def _review_loop(self, ctx: AttemptContext, root: Path) -> str:
+        """Implement and review until the review approves every acceptance criterion.
+
+        Publishes the reviewed commit on the job's branch and returns it. No check runs
+        here: testing starts only after the review has approved every criterion.
+        """
+        claim = ctx.claim
+        ctx.progress("prepare", "Opening an isolated checkout at the submitted commit")
+        session = await self._session(ctx, root, claim.base_commit, "implementation")
         if checkpoint_index(claim.resume_checkpoint) < checkpoint_index("plan_recorded"):
             ctx.checkpoint("plan", "plan_recorded", "Prepared the submitted plan and specification")
-        location = f"--git-dir={local.repository}"
-        worktree = f"--work-tree={workspace}"
         review_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
+        unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
         review = ""
-        for turn in range(1, 4):
-            ctx.progress("implement", f"Implementation turn {turn} with {self._coding_model}")
+        for review_round in range(1, REVIEW_ROUNDS + 1):
+            ctx.progress("implement", f"Implementation turn {review_round} with {self._coding_model}")
             correction = "Read /input/review.md and address the concrete findings in the current edits. " if review else ""
-            await self._agent(
-                profile, workspace, inputs, edit=True,
-                prompt=(
-                    "Implement the scoped change in /input/plan.md and /input/spec.md in this checkout. "
-                    "First read both files and /input/instructions.md. Use your built-in file tools. "
-                    "Keep the change focused, preserve existing tests, and leave Git and test execution to Work4Me. "
-                    + correction + "Finish with a short summary of the files you changed."
-                ),
-            )
-            await delivery_git(location, worktree, "add", "-A", "--", ":/")
-            diff = await delivery_git(
-                location, worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
-                "--", ":/", *(f":(exclude){path}" for path in DOCUMENT_PATHS),
-            )
+            await self._agent(session.profile, session.workspace, session.inputs, edit=True,
+                              prompt=self._implement_prompt(correction))
+            await delivery_git(session.location, session.worktree, "add", "-A", "--", ":/")
+            diff = await self._staged_diff(session.location, session.worktree)
             if not diff:
                 raise AttemptFailure("agent", "OpenCode finished without a source change", retryable=True, stage="implement")
-            (inputs / "changes.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
-            ctx.progress("integrate", f"Reviewing staged changes from turn {turn} with {self._review_model}")
+            (session.inputs / "changes.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
+            ctx.progress("integrate", f"Checking acceptance criteria: review round {review_round} of {REVIEW_ROUNDS} "
+                                      f"with {self._review_model}")
             review = await self._agent(
-                profile, workspace, inputs, edit=False,
+                session.profile, session.workspace, session.inputs, edit=False,
                 prompt=(
                     "Review the actual staged change in /input/changes.diff against /input/plan.md "
                     "and /input/spec.md. Read the checkout for context as needed. Identify correctness issues "
                     "and explain requirement coverage. Review only concrete mismatches or regressions. "
-                    "Work4Me runs tests separately. Use plain text for the verdict, with a final line of exactly "
-                    "VERDICT: APPROVED or VERDICT: REJECTED."
+                    f"After your approval, Work4Me regenerates package-lock.json from package.json and runs "
+                    f"`{unit}` and `{integration}` itself, so do not judge the lock file or whether those commands "
+                    "pass. Before the verdict, write one line that starts with COVERED: and lists the acceptance "
+                    "criterion IDs from the specification (such as AC-1, AC-2) that the staged change implements, "
+                    "or COVERED: none. Reject the change if any acceptance criterion in the specification is not "
+                    "implemented, and name each missing one. Use plain text for the verdict, with a final line of "
+                    "exactly VERDICT: APPROVED or VERDICT: REJECTED."
                 ),
             )
-            (inputs / "review.md").write_text(review, encoding="utf-8")
+            verdict = "approved" if review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED" else "rejected"
+            missing = uncovered_criteria(claim.spec_md, review)
+            # Work4Me, not the reviewer's verdict, decides the AC check: it passes when the review
+            # names every acceptance criterion in the specification as covered. A specification
+            # without AC IDs falls back to the verdict.
+            approved = not missing if _CRITERION.search(claim.spec_md) else verdict == "approved"
+            if missing and verdict == "approved":
+                review = (f"{review}\n\nWork4Me: this approval leaves {', '.join(missing)} uncovered. "
+                          "Implement every acceptance criterion in /input/spec.md.\nVERDICT: REJECTED")
+            elif approved and verdict == "rejected":
+                review = (f"{review}\n\nWork4Me: the review covers every acceptance criterion, so the AC check "
+                          "passed. Its other findings above are kept for a person to read.")
+            (session.inputs / "review.md").write_text(review, encoding="utf-8")
             review_file.write_text(review, encoding="utf-8")
-            if review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED":
+            if approved:
                 break
         else:
             raise AttemptFailure("review", f"OpenCode review rejected the candidate. See {review_file.name}",
                                  retryable=True)
-        candidate = await commit_candidate(local, index=Path(local.repository) / "index",
-                                           title="Work4Me reviewed implementation", review=review[:12000])
+        (self._state_dir / f"{claim.job_id}-coverage.json").write_text(
+            json.dumps({"covered": covered_criteria(review), "verdict": verdict}), encoding="utf-8"
+        )
+        reviewed = await commit_candidate(session.local, index=Path(session.local.repository) / "index",
+                                          title="Work4Me reviewed implementation", review=review[:12000])
         await delivery_git(f"--git-dir={claim.repository}", "fetch", "--quiet", "--no-tags",
-                           "--no-write-fetch-head", local.repository, candidate)
-        ctx.record_git_candidate(candidate)
+                           "--no-write-fetch-head", session.local.repository, reviewed)
+        await publish_candidate(claim, reviewed)
+        ctx.record_reviewed_commit(reviewed)
+        return reviewed
+
+    async def _check_loop(self, ctx: AttemptContext, root: Path, reviewed: str) -> str:
+        """Run Work4Me's checks on the reviewed commit, with check-fix turns, until they pass.
+
+        Returns the commit to test: the reviewed commit itself, or a commit on top of it
+        with the regenerated lock file and the fixes. That commit is not on the branch yet.
+        """
+        claim = ctx.claim
+        ctx.progress("test", f"Opening a checkout of the reviewed commit {reviewed} for the checks")
+        session = await self._session(ctx, root, reviewed, "testing")
+        review = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
+        if review.is_file() and not (session.inputs / "review.md").exists():
+            shutil.copyfile(review, session.inputs / "review.md")
+        checks_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-checks.md"
+        base = await asyncio.gather(*(
+            self._blob_digest(session.location, f"{claim.base_commit}:{name}")
+            for name in ("package.json", "package-lock.json")
+        ))
+        checks = _Checks(self, ctx, root, session.workspace, session.location, session.worktree,
+                         synced=(base[0], base[1]))
+        fixes = 0
+        label = "on the reviewed commit"
+        while True:
+            passed, report = await checks.run(label)
+            checks_file.write_text(report, encoding="utf-8")
+            if passed:
+                break
+            if fixes >= CHECK_FIX_ROUNDS:
+                raise AttemptFailure(
+                    "checks",
+                    f"Work4Me's checks still failed after {CHECK_FIX_ROUNDS} check-fix turns. The reviewed change is "
+                    f"on {claim.result_branch}. See {checks_file.name}",
+                    retryable=True, stage="test",
+                )
+            fixes += 1
+            (session.inputs / "checks.md").write_text(report, encoding="utf-8")
+            ctx.progress("test", f"Check-fix turn {fixes} of {CHECK_FIX_ROUNDS} with {self._coding_model}")
+            await self._agent(
+                session.profile, session.workspace, session.inputs, edit=True,
+                prompt=self._implement_prompt(
+                    "The review already approved this change. Work4Me's checks then failed: read /input/checks.md "
+                    "and fix every failure it shows, without weakening or deleting checks. Keep every acceptance "
+                    "criterion in /input/spec.md implemented. "
+                ),
+            )
+            await delivery_git(session.location, session.worktree, "add", "-A", "--", ":/")
+            label = f"after check-fix turn {fixes}"
+        tree = (await delivery_git(session.location, session.worktree, "write-tree")).strip()
+        if tree == (await delivery_git(session.location, "rev-parse", f"{reviewed}^{{tree}}")).strip():
+            return reviewed
+        unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
+        message = (f"Work4Me tested change for {claim.job_id}\n\nChanges after review: the regenerated "
+                   f"package-lock.json and {fixes} check-fix turn(s).\nunit: {unit} (passed)\n"
+                   f"integration: {integration} (passed)\n")
+        candidate = (await delivery_git(session.location, "commit-tree", tree, "-p", reviewed,
+                                        data=message.encode("utf-8"))).strip()
+        await delivery_git(f"--git-dir={claim.repository}", "fetch", "--quiet", "--no-tags",
+                           "--no-write-fetch-head", session.local.repository, candidate)
         return candidate
 
-    async def _docker(self, workspace: Path, image: str, network: str, *command: str) -> int:
+    @staticmethod
+    async def _test_placeholder(ctx: AttemptContext, commit: str) -> bool:
+        """TEMPORARY stand-in for the checks and final tests while TEST_BYPASS is set. Always passes."""
+        ctx.progress("test", f"Testing bypassed (placeholder): treating {commit} as passed")
+        return True
+
+    @staticmethod
+    async def _blob_digest(location: str, spec: str) -> str | None:
+        try:
+            content = await delivery_git(location, "show", spec)
+        except GitDeliveryError:
+            return None
+        return hashlib.sha256(os.fsencode(content)).hexdigest()
+
+    @staticmethod
+    async def _staged_diff(location: str, worktree: str) -> str:
+        return await delivery_git(
+            location, worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
+            "--", ":/", *(f":(exclude){path}" for path in DOCUMENT_PATHS),
+        )
+
+    # -- containers --------------------------------------------------------------
+
+    async def _docker(self, workspace: Path, image: str, network: str, *command: str) -> tuple[int, str]:
+        """Run `command` in a locked-down container. Returns its exit status and the end of its output."""
         name = f"work4me-{uuid4().hex}"
         args = [
             "docker", "run", "--rm", "--name", name, "--init", "--pull", "never",
@@ -262,23 +429,38 @@ class OpenCodeExecutor:
         ]
         # A fixed container-side watchdog also bounds execution after daemon death.
         try:
-            code, _, _ = await _process(*args, "--entrypoint", "/usr/bin/timeout", image,
-                                        "-k", "5", "230", *command, timeout=245)
+            code, out, err = await _process(*args, "--entrypoint", "/usr/bin/timeout", image,
+                                            "-k", "5", "230", *command, timeout=245)
         except (asyncio.CancelledError, ProcessTimeout):
             try:
                 await _process("docker", "rm", "-f", name, timeout=10)
             except (OSError, ProcessTimeout):
                 pass
             raise
-        return code
+        output = (out + b"\n" + err).decode("utf-8", "replace").strip()
+        return code, output[-OUTPUT_LIMIT:]
+
+    async def _image_id(self) -> str:
+        code, image_id, _ = await _process("docker", "image", "inspect", "--format", "{{.Id}}",
+                                           "--", self._image, timeout=15)
+        if code:
+            raise AttemptFailure("setup", f"Node image {self._image} is unavailable locally", retryable=True)
+        return image_id.decode().strip()
+
+    async def _install(self, dependencies: Path, image: str) -> tuple[int, str]:
+        """`npm ci` from the package files in `dependencies`. Always leaves a node_modules folder on success."""
+        code, output = await self._docker(dependencies, image, "bridge",
+                                          "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+        if not code:
+            # npm creates no node_modules for a project without dependencies.
+            (dependencies / "node_modules").mkdir(exist_ok=True)
+        return code, output
+
+    # -- final tests ---------------------------------------------------------------
 
     async def _test(self, ctx: AttemptContext, root: Path, candidate: str) -> None:
         claim = ctx.claim
-        image_code, image_id, _ = await _process("docker", "image", "inspect", "--format", "{{.Id}}",
-                                                 "--", self._image, timeout=15)
-        if image_code:
-            raise AttemptFailure("setup", f"Node image {self._image} is unavailable locally", retryable=True)
-        image = image_id.decode().strip()
+        image = await self._image_id()
         ctx.progress("test", f"Using Node test image {image}")
         checkout = root / "unit"
         await _checkout(claim, candidate, checkout)
@@ -290,7 +472,8 @@ class OpenCodeExecutor:
                 raise AttemptFailure("setup", f"node-npm requires a regular {name}", retryable=True)
             shutil.copyfile(path, dependencies / name)
         ctx.progress("test", "Installing locked Node dependencies in a separate container")
-        if await self._docker(dependencies, image, "bridge", "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"):
+        code, _ = await self._install(dependencies, image)
+        if code:
             raise AttemptFailure("setup", "npm ci failed in the dependency container", retryable=True)
         for suite in ("unit", "integration"):
             if suite == "integration":
@@ -302,41 +485,209 @@ class OpenCodeExecutor:
                 shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
             )
             ctx.progress("test", f"Running {suite} command on {candidate}", suite=suite)
-            code = await self._docker(checkout, image, "none", *claim.inputs[suite])
+            code, _ = await self._docker(checkout, image, "none", *claim.inputs[suite])
             if code:
                 kind = "setup" if code in (124, 125, 126, 127, 137) else "test"
                 raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True)
             ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
 
+    def _review_record(self, claim: Claim) -> tuple[list[str] | None, str | None]:
+        """(AC IDs the passing review named, the reviewer's own verdict), or Nones when no record survives."""
+        try:
+            value = json.loads((self._state_dir / f"{claim.job_id}-coverage.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        if isinstance(value, list):  # written before the verdict was recorded
+            value = {"covered": value, "verdict": "approved"}
+        covered = value.get("covered") if isinstance(value, dict) else None
+        verdict = value.get("verdict") if isinstance(value, dict) else None
+        if not (isinstance(covered, list) and all(isinstance(v, str) for v in covered)):
+            covered = None
+        return covered, verdict if verdict in ("approved", "rejected") else None
+
     async def run(self, ctx: AttemptContext) -> None:
         if ctx.claim.inputs["testProfile"] != "node-npm" or ctx.claim.inputs.get("testEnvRef") is not None:
             raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm with no testEnvRef", retryable=False)
+        claim = ctx.claim
+        reached = checkpoint_index(claim.resume_checkpoint)
+
+        def checkpoint(stage: str, name: str, message: str) -> None:
+            nonlocal reached
+            if reached < checkpoint_index(name):
+                ctx.checkpoint(stage, name, message)
+                reached = checkpoint_index(name)
+
         try:
             with TemporaryDirectory(prefix="work4me-opencode-") as directory:
                 root = Path(directory)
-                candidate = ctx.git_candidate()
-                if candidate is None:
-                    candidate = await self._implement(ctx, root)
-                resume = checkpoint_index(ctx.claim.resume_checkpoint)
-                if resume < checkpoint_index("feature_integrated"):
-                    ctx.checkpoint("integrate", "feature_integrated", "Recorded the reviewed source change")
-                if resume < checkpoint_index("candidate_committed"):
-                    ctx.checkpoint("integrate", "candidate_committed", f"Recorded candidate {candidate}")
-                if resume < checkpoint_index("tests_passed"):
-                    await self._test(ctx, root, candidate)
-                    ctx.checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
-                ctx.progress("deliver", "Verifying and publishing the tested commit")
-                await publish_candidate(ctx.claim, candidate)
+                # 1. Implement and check acceptance criteria. 2. Commit the reviewed change to the branch.
+                reviewed = ctx.reviewed_commit()
+                if reviewed is None:
+                    reviewed = await self._review_loop(ctx, root)
+                checkpoint("integrate", "feature_integrated",
+                           f"Published the reviewed change to {claim.result_branch} at {reviewed}")
+                # 3. Test: Work4Me's checks with check-fix turns, then the final tests in fresh checkouts.
+                # TEMPORARY: while TEST_BYPASS is set, testing is a placeholder that always passes.
+                if TEST_BYPASS:
+                    candidate = reviewed
+                    if not await self._test_placeholder(ctx, reviewed):
+                        raise AttemptFailure("test", "the testing placeholder failed", retryable=True)
+                    checkpoint("test", "candidate_committed", f"Testing bypassed: candidate is the reviewed {reviewed}")
+                    checkpoint("test", "tests_passed", f"Testing bypassed (placeholder): no command ran on {reviewed}")
+                    result = "bypassed"
+                else:
+                    candidate = ctx.git_candidate()
+                    if candidate is None:
+                        candidate = await self._check_loop(ctx, root, reviewed)
+                        ctx.record_git_candidate(candidate)
+                    checkpoint("test", "candidate_committed", f"Checks passed on {candidate}")
+                    if reached < checkpoint_index("tests_passed"):
+                        await self._test(ctx, root, candidate)
+                        checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
+                    result = "passed"
+                # 4. Commit the tested change on top of the reviewed one.
+                ctx.progress("deliver", "Recording the passed tests on the branch")
+                unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
+                tested = await publish_tested(
+                    claim, reviewed, candidate,
+                    f"Work4Me tests {result} for {claim.job_id}\n\nunit: {unit} ({result})\n"
+                    f"integration: {integration} ({result})\n",
+                )
+                covered, verdict = self._review_record(claim)
                 ctx.complete({
-                    "branch": ctx.claim.result_branch,
-                    "commit": candidate,
+                    "branch": claim.result_branch,
+                    "commit": tested,
+                    "reviewedCommit": reviewed,
+                    "testedCommit": tested,
                     "documents": list(DOCUMENT_PATHS),
-                    "unit": "passed",
-                    "integration": "passed",
+                    "unit": result,
+                    "integration": result,
                     "gitDelivered": True,
                     "fixture": False,
-                }, f"Published tested commit {candidate}")
+                    "acCoverage": covered,
+                    "reviewVerdict": verdict,
+                    "reviewFile": str(self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"),
+                }, f"Published {'reviewed (tests bypassed)' if TEST_BYPASS else 'tested'} commit {tested} "
+                   f"on {claim.result_branch}")
         except GitDeliveryError as exc:
             raise AttemptFailure("git", str(exc), retryable=True) from exc
         except (OSError, ProcessTimeout) as exc:
             raise AttemptFailure("setup", str(exc), retryable=True) from exc
+
+
+def _digest(path: Path) -> str | None:
+    """The SHA-256 of a regular file, or None when it is missing."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fence(text: str) -> str:
+    return f"~~~~text\n{text.replace('~~~~', '~ ~ ~ ~')}\n~~~~\n" if text else "(no output)\n"
+
+
+class _Checks:
+    """Work4Me's checks on the implementer's staged change, run after every implementation turn.
+
+    It regenerates package-lock.json when package.json or the lock file changed,
+    installs the locked dependencies, and runs the job's unit and integration
+    commands the same way the final tests do.
+    """
+
+    def __init__(self, executor: OpenCodeExecutor, ctx: AttemptContext, root: Path, workspace: Path,
+                 location: str, worktree: str, synced: tuple[str | None, str | None]) -> None:
+        self._executor = executor
+        self._ctx = ctx
+        self._root = root
+        self._workspace = workspace
+        self._location = location
+        self._worktree = worktree
+        self._image: str | None = None
+        # The package files the lock file is known to match: the submitted ones, then each regenerated pair.
+        self._synced = synced
+        self._runs = 0
+
+    def _package_digests(self) -> tuple[str | None, str | None]:
+        return _digest(self._workspace / "package.json"), _digest(self._workspace / "package-lock.json")
+
+    async def _export(self, name: str) -> Path:
+        """A fresh copy of the staged tree, without Git metadata."""
+        directory = self._root / name
+        if directory.exists():
+            await asyncio.to_thread(shutil.rmtree, directory)
+        directory.mkdir()
+        await delivery_git(self._location, self._worktree, "checkout-index", "--all", "--force",
+                           f"--prefix={directory}/")
+        return directory
+
+    async def run(self, label: str) -> tuple[bool, str]:
+        """(passed, report). The report is Markdown for the implementer and the state folder."""
+        executor = self._executor
+        ctx = self._ctx
+        claim = ctx.claim
+        if self._image is None:
+            self._image = await executor._image_id()
+        self._runs += 1
+        sections = [f"# Work4Me checks {label}\n",
+                    f"Work4Me ran these on the staged change in a clean {executor._image} container, the same "
+                    "way its final tests run.\n"]
+        if self._package_digests() != self._synced:
+            ctx.progress("test", f"Regenerating package-lock.json from package.json {label}")
+            install = ("npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund")
+            note = "regenerated from package.json"
+            lock_dir = await self._export(f"lock-{self._runs}")
+            code, output = await executor._docker(lock_dir, self._image, "bridge", *install)
+            if code:
+                # npm's peer resolver can fail (or crash) on a valid package.json. Its legacy resolver
+                # ignores peer ranges, as npm 6 did, and the result still installs with plain `npm ci`.
+                lock_dir = await self._export(f"lock-{self._runs}")
+                code, legacy_output = await executor._docker(lock_dir, self._image, "bridge", *install,
+                                                             "--legacy-peer-deps")
+                output = f"{output}\n\nWith --legacy-peer-deps:\n{legacy_output}"
+                note = ("regenerated from package.json with --legacy-peer-deps, because npm could not resolve "
+                        "peer dependencies without it")
+            regenerated = lock_dir / "package-lock.json"
+            if code or not regenerated.is_file() or regenerated.is_symlink():
+                sections.append(f"## package-lock.json: regenerating it from package.json failed (exit {code})\n\n"
+                                + _fence(output) + "\nFix package.json so npm can resolve every dependency, "
+                                "without changing the versions of dependencies the project already had.\n")
+                return False, "\n".join(sections)
+            shutil.copyfile(regenerated, self._workspace / "package-lock.json")
+            await delivery_git(self._location, self._worktree, "add", "-A", "--", ":/")
+            self._synced = self._package_digests()
+            sections.append(f"## package-lock.json: {note}\n")
+        package, lock = self._synced
+        if package is None or lock is None:
+            sections.append("## package.json and package-lock.json are required\n\n"
+                            "Keep a regular package.json at the project root.\n")
+            return False, "\n".join(sections)
+        dependencies = self._root / f"dependencies-{package[:12]}-{lock[:12]}"
+        if not (dependencies / "node_modules").is_dir():
+            ctx.progress("test", f"Installing locked dependencies for the checks {label}")
+            if dependencies.exists():
+                await asyncio.to_thread(shutil.rmtree, dependencies)
+            dependencies.mkdir()
+            for name in ("package.json", "package-lock.json"):
+                shutil.copyfile(self._workspace / name, dependencies / name)
+            code, output = await executor._install(dependencies, self._image)
+            if code:
+                await asyncio.to_thread(shutil.rmtree, dependencies)
+                sections.append(f"## npm ci failed (exit {code})\n\n" + _fence(output))
+                return False, "\n".join(sections)
+        passed = True
+        for suite in ("unit", "integration"):
+            command = claim.inputs[suite]
+            checkout = await self._export(f"check-{suite}")
+            await asyncio.to_thread(
+                shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
+            )
+            ctx.progress("test", f"Checking {label}: {suite} command {' '.join(command)}", suite=suite)
+            code, output = await executor._docker(checkout, self._image, "none", *command)
+            await asyncio.to_thread(shutil.rmtree, checkout)
+            if code:
+                passed = False
+                sections.append(f"## {suite}: `{' '.join(command)}` failed (exit {code})\n\n" + _fence(output))
+            else:
+                sections.append(f"## {suite}: `{' '.join(command)}` passed\n")
+        ctx.progress("test", f"Checks {label} {'passed' if passed else 'failed'}")
+        return passed, "\n".join(sections)

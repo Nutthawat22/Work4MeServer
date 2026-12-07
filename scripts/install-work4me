@@ -1,12 +1,73 @@
 #!/bin/sh
+# Install the work4me command from this checkout, create its settings files,
+# and print what is left to do. Safe to run again: existing settings are kept.
 set -eu
 
 if ! command -v uv >/dev/null 2>&1; then
-    printf '%s\n' 'Install uv and put it on PATH before running this script.' >&2
+    if [ -x "$HOME/.local/bin/uv" ]; then
+        printf '%s\n' 'uv is installed in ~/.local/bin but that folder is not on PATH.' \
+            'Run: export PATH="$HOME/.local/bin:$PATH"   (or open a new terminal), then run this script again.' >&2
+    else
+        printf '%s\n' 'uv is not installed. Install it as your own user (not with sudo):' \
+            '' \
+            '  curl -LsSf https://astral.sh/uv/install.sh | sh' \
+            '' \
+            'Then open a new terminal (or run: export PATH="$HOME/.local/bin:$PATH") and run this script again.' \
+            'See "Install uv" in README.md for details.' >&2
+    fi
     exit 1
 fi
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-uv tool install --editable "$project_dir"
+uv tool install --editable --reinstall "$project_dir"
 bin_dir=$(uv tool dir --bin)
-printf 'Work4Me command installed at %s/work4me\n' "$bin_dir"
+work4me="$bin_dir/work4me"
+printf '\nWork4Me command installed at %s\n' "$work4me"
+case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) printf 'Add %s to PATH, or run "uv tool update-shell".\n' "$bin_dir" ;;
+esac
+
+printf '\nSettings:\n'
+"$work4me" init | sed 's/^/  /'
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/work4me"
+
+printf '\nPrerequisites for the opencode runner:\n'
+missing=0
+for tool in opencode bwrap docker git; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        printf '  ok       %s\n' "$tool"
+    else
+        printf '  missing  %s\n' "$tool"
+        missing=1
+    fi
+done
+node_image="node:22-bookworm-slim"
+if command -v docker >/dev/null 2>&1 && docker image inspect "$node_image" >/dev/null 2>&1; then
+    printf '  ok       Docker image %s\n' "$node_image"
+else
+    printf '  missing  Docker image %s (docker pull %s)\n' "$node_image" "$node_image"
+    missing=1
+fi
+
+printf '\nNext steps:\n'
+step=1
+if grep -q 'replace-with-your-api-key' "$config_dir/opencode.json" 2>/dev/null; then
+    printf '  %s. Put your model and API key in %s/opencode.json\n' "$step" "$config_dir"
+    printf '     (README "Supported OpenCode providers" lists provider IDs and custom endpoints).\n'
+    step=$((step + 1))
+fi
+if [ "$missing" -ne 0 ]; then
+    printf '  %s. Install the missing prerequisites above.\n' "$step"
+    step=$((step + 1))
+fi
+printf '  %s. Start the daemon and leave it running: work4me serve\n' "$step"
+step=$((step + 1))
+printf '  %s. To use Work4Me as the AI-SDLC Code implementer, add this to\n' "$step"
+printf '     ~/.config/ai-sdlc/external_agents.yaml under "providers:":\n\n'
+printf '       work4me:\n'
+printf '         skill_dir: "%s/ai-sdlc-provider"\n' "$project_dir"
+printf '         bind: git\n'
+printf '         roles: [implementer]\n\n'
+printf '     Then run "ai-sdlc agents show work4me", activate it with the preview digest it prints,\n'
+printf '     and set "agent_plugin: work4me" on the implementer profile in stage_profiles.yaml.\n'

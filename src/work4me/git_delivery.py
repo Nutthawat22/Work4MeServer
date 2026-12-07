@@ -99,3 +99,41 @@ async def publish_candidate(claim: Claim, commit: str) -> None:
     if await _branch_head(claim, ref) != commit:
         raise GitDeliveryError(f"{claim.result_branch} moved during delivery")
     await _check_checkout(claim, ref)
+
+
+async def publish_tested(claim: Claim, reviewed: str, candidate: str, message: str) -> str:
+    """Advance the job's branch from the reviewed commit to the tested commit.
+
+    `candidate` is the commit the tests passed on. When it is the reviewed commit,
+    an empty commit on top records the passed tests. Otherwise `candidate` is a child
+    of the reviewed commit (the fixes made while testing) and the branch moves to it.
+    A resumed attempt that already advanced the branch reuses that commit.
+    """
+    ref = f"refs/heads/{claim.result_branch}"
+    await _check_checkout(claim, ref)
+    current = await _branch_head(claim, ref)
+    if current is None:
+        raise GitDeliveryError(f"{claim.result_branch} does not exist; the reviewed commit was not published")
+    if candidate != reviewed:
+        parents = (await _git(claim, "rev-list", "--parents", "-n", "1", candidate)).split()
+        if parents[1:] != [reviewed]:
+            raise GitDeliveryError(f"tested commit {candidate} is not a child of the reviewed commit {reviewed}")
+    tree = (await _git(claim, "rev-parse", f"{candidate}^{{tree}}")).strip()
+    if current != reviewed:
+        if current == candidate:
+            return current
+        parents = (await _git(claim, "rev-list", "--parents", "-n", "1", current)).split()
+        if (candidate == reviewed and parents[1:] == [reviewed]
+                and (await _git(claim, "rev-parse", f"{current}^{{tree}}")).strip() == tree):
+            return current
+        raise GitDeliveryError(f"{claim.result_branch} moved to {current} after review")
+    if candidate == reviewed:
+        body = f"{message}\nReviewed commit: {reviewed}\nDelivery ID: {uuid4()}\n"
+        tested = (await _git(claim, "commit-tree", tree, "-p", reviewed, data=body.encode("utf-8"))).strip()
+    else:
+        tested = candidate
+    await _git(claim, "update-ref", "--no-deref", ref, tested, reviewed)
+    if await _branch_head(claim, ref) != tested:
+        raise GitDeliveryError(f"{claim.result_branch} moved during delivery")
+    await _check_checkout(claim, ref)
+    return tested

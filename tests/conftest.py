@@ -169,12 +169,12 @@ def _connectable(path: Path) -> bool:
 class AcpClient:
     """Drives `work4me acp` over stdio, checking that every stdout line is a JSON-RPC message."""
 
-    def __init__(self, env: Env, extra_args: tuple[str, ...] = ()) -> None:
+    def __init__(self, env: Env, extra_args: tuple[str, ...] = (), command: str = "acp") -> None:
         self._ids = itertools.count(1)
         self.stderr_path = env.workdir / f"acp-{id(self)}.log"
         stderr = open(self.stderr_path, "wb")
         self.proc = subprocess.Popen(
-            [*WORK4ME, "acp", *extra_args],
+            [*WORK4ME, command, *extra_args],
             env=env.vars,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -316,8 +316,8 @@ def service(workdir: Path) -> Iterator[Callable[..., tuple[Env, DaemonProcess]]]
 def acp_clients() -> Iterator[Callable[[Env], AcpClient]]:
     clients: list[AcpClient] = []
 
-    def open_client(env: Env, *extra_args: str) -> AcpClient:
-        client = AcpClient(env, extra_args)
+    def open_client(env: Env, *extra_args: str, command: str = "acp") -> AcpClient:
+        client = AcpClient(env, extra_args, command)
         clients.append(client)
         return client
 
@@ -326,3 +326,9 @@ def acp_clients() -> Iterator[Callable[[Env], AcpClient]]:
         if client.proc.poll() is None:
             client.kill()
         assert not client.protocol_violations, client.protocol_violations
+
+
+@pytest.fixture(autouse=True)
+def _real_tests(monkeypatch):
+    """The suite exercises real testing even while the runner's temporary TEST_BYPASS is on."""
+    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", False)

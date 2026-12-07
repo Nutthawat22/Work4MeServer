@@ -1,0 +1,14 @@
+#!/bin/sh
+# AI-SDLC starts this file with no arguments and speaks ACP over stdin/stdout.
+# It runs `work4me ai-sdlc-acp`, which talks to the running Work4Me daemon.
+# AI-SDLC passes only HOME, PATH and a few other variables, so the daemon
+# socket comes from ~/.config/work4me/work4me.env or the default location.
+set -eu
+if command -v work4me >/dev/null 2>&1; then
+    exec work4me ai-sdlc-acp
+fi
+if [ -x "$HOME/.local/bin/work4me" ]; then
+    exec "$HOME/.local/bin/work4me" ai-sdlc-acp
+fi
+printf '%s\n' 'work4me-acp: the work4me command was not found; run scripts/install-work4me in the Work4MeServer checkout' >&2
+exit 127

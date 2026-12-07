@@ -37,7 +37,7 @@ Choose inputs that match the daemon's runner.
 | --- | --- |
 | `fixture` | Simulated coding, checks, and delivery |
 | `git-fixture` | Real branch with a document-only commit and simulated checks |
-| `opencode` | Reviewed source changes and a branch published after both submitted checks pass |
+| `opencode` | Reviewed source changes. The branch gets the reviewed commit after review, then a tested commit on top after both submitted checks pass |
 
 Set `repository` to the absolute local checkout where the result branch should appear. Confirm the intended revision with `git -C "$repo" rev-parse --verify '<ref>^{commit}'` and send the full SHA as `baseCommit`. Work4Me isolates implementation and testing itself and delivers back to the submitted repository.
 
@@ -68,14 +68,19 @@ Read `session/update` notifications for the current session with `params.update.
 2. Send `status` for a job snapshot or `follow` to stream persisted progress. Use `afterSeq: 0` to replay from the start, or resume after the last processed event number. Deduplicate by `(jobId, seq)`. If the final snapshot shows `supersededByAttempt`, follow again from the returned `cursor`. Closing the bridge or sending an ACP `session/cancel` notification with the session ID ends the watch.
 3. If the snapshot is `failed` and `retryable: true`, address the reported cause before sending `retry`. Use a new request ID for that retry and reuse it if the retry acknowledgment is lost. A retry keeps the original inputs and resumes from the saved checkpoint. Submit a new job to change the base, documents, or commands.
 
+4. To stop a queued or running job, send `cancel`. The reply is the terminal snapshot: the attempt fails with error kind `cancelled` and stays retryable.
+
 Each line is a separate Work4Me prompt. Substitute the ID returned by `submit`.
 
 ```jsonl
 {"version":1,"op":"status","jobId":"j1"}
 {"version":1,"op":"follow","jobId":"j1","afterSeq":0}
 {"version":1,"op":"retry","jobId":"j1","requestId":"example-retry-001"}
+{"version":1,"op":"cancel","jobId":"j1"}
 ```
 
-For real delivery, require a terminal `job` snapshot with `state: "complete"` and a result with `gitDelivered: true` and `fixture: false`. Verify that `git -C "$repo" rev-parse --verify "refs/heads/$branch"` equals the returned commit. For a Git fixture, `gitDelivered: true` still identifies a real branch, and `fixture: true` identifies simulated checks.
+For real delivery, require a terminal `job` snapshot with `state: "complete"` and a result with `gitDelivered: true` and `fixture: false`. Verify that `git -C "$repo" rev-parse --verify "refs/heads/$branch"` equals the returned commit. With the `opencode` runner, that commit is the tested commit, whose parent is `reviewedCommit`. A failed snapshot that carries `reviewedCommit` means the change passed review and the branch holds it, but the job failed later, usually in testing (error kind `test`). Error kind `checks` means Work4Me's own checks kept failing before review, and `review` means the review never approved. For a Git fixture, `gitDelivered: true` still identifies a real branch, and `fixture: true` identifies simulated checks.
+
+For AI-SDLC's Code stage, use the separate skill folder [`ai-sdlc-provider/`](../../ai-sdlc-provider/SKILL.md) instead of this raw protocol.
 
 Report the job ID, branch, commit, and check outcomes. Leave checkout switches, pushes, and merges to the caller's explicit instructions.
