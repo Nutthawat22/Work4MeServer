@@ -2,7 +2,7 @@
 
 Work4Me is designed to take a pinned commit, a plan and a specification, and return a local branch whose commit passed review and both test suites. See the [design](docs/work4me-v2-design.md) and the [architecture](docs/work4me-v2-architecture.md).
 
-External agents and pipelines can load [SKILL.md](SKILL.md) for the ACP contract and job workflow against a running daemon.
+External agents and pipelines that drive the daemon directly can load [skills/work4me/SKILL.md](skills/work4me/SKILL.md) for the ACP contract and job workflow. AI-SDLC uses the separate [`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) skill instead, described under "Use as the AI-SDLC Code implementer".
 
 ## Status
 

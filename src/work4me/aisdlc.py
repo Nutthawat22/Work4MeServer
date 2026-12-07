@@ -136,11 +136,28 @@ def split_request(text: str) -> tuple[str, str]:
     return (plan if plan and plan.strip() else text), (spec if spec and spec.strip() else text)
 
 
+_TITLE_PREFIX = re.compile(r"^(?:feature\s+specification|implementation\s+plan|specification|spec|plan)\s*:\s*", re.I)
+#: Headings that name a template section, not the change.
+_GENERIC_TITLES = frozenset({
+    "", "scope", "overview", "summary", "feature", "feature specification", "implementation plan",
+    "specification", "spec", "plan", "requirements", "design", "clarifications",
+})
+
+
 def task_title(spec: str, text: str) -> str:
-    for line in (*spec.splitlines(), *text.splitlines()):
-        line = line.strip().lstrip("#").strip()
-        if line:
-            return re.sub(r"^(Plan|Specification|Spec):\s*", "", line)[:72]
+    """A short name for the change: the first specific heading, else the spec's first plain sentence."""
+    lines = (*spec.splitlines(), *text.splitlines())
+    for document in (spec, text):
+        # Only a document's first heading names it; later headings are its sections.
+        heading = next((line.strip() for line in document.splitlines() if line.strip().startswith("#")), "")
+        title = _TITLE_PREFIX.sub("", heading.lstrip("#").strip()).strip()
+        if title.lower() not in _GENERIC_TITLES and "[" not in title:
+            return title[:72]
+    for line in lines:
+        stripped = line.strip()
+        # Skip headings, metadata lines such as **Status**, quotes, lists and code fences.
+        if stripped and not stripped.startswith(("#", "*", ">", "-", "|", "`", "<")):
+            return stripped.rstrip(".")[:72]
     return "Work4Me implementation"
 
 

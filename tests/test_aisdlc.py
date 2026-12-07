@@ -49,6 +49,12 @@ def test_split_request_and_title():
     assert split_request("just text") == ("just text", "just text")
     assert task_title(spec, REQUEST) == "Export invoices"
     assert task_title("", "# Plan: Fix it") == "Fix it"
+    # Template headings name a section, not the change: use the spec's first plain sentence.
+    spec_kit = ("# Feature Specification: Scope\n\nUpdate Step 3, Connect to your WiFi.\n\n"
+                "**Feature Branch**: `wifi`\n\n## Clarifications\n\n### User answers (3 decisions)\n")
+    assert task_title(spec_kit, "# Implementation Plan: Scope\n") == "Update Step 3, Connect to your WiFi"
+    assert task_title("# Feature Specification: [FEATURE NAME]\n\n**Status**: draft\n", "") == "Work4Me implementation"
+    assert task_title("# Feature Specification: Wi-Fi refresh\n", "") == "Wi-Fi refresh"
 
 
 def _package(path: Path, scripts: dict | None) -> None:

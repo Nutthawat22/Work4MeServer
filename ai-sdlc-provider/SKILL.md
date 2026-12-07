@@ -35,13 +35,30 @@ Work4Me chooses its own checks. It uses a `work4me.json` file at the project roo
 
 Read `provider_status`:
 
-- `outcome`: `passed` only when Work4Me's review approved the change, both checks passed and the change is in the worktree. `failed` and `cancelled` come with `error`, a reason a person can read. `null` means the job is still working.
-- `failed_phase`: with `outcome` `failed`, why: `checks` (Work4Me's own checks kept failing before review), `review` (the review never approved), `test` (the final checks failed after review), or another kind such as `setup`, `agent` or `git`. `null` otherwise.
-- `review_passed`, `reviewed_commit`, `review_branch`: `review_passed` is `true` once the change passed Work4Me's review. Its commit `reviewed_commit` is then on `review_branch` (`work4me/<jobId>`) in the project's repository, even when the job fails afterwards. A failed job never puts that change in the worktree. A person can read it on that branch.
+- `outcome`: `passed` only when Work4Me's review found every acceptance criterion covered, testing passed and the change is in the worktree. `failed` and `cancelled` come with `error`, a reason a person can read. `null` means the job is still working.
+- `failed_phase`: with `outcome` `failed`, why: `review` (an acceptance criterion was still uncovered after the last review round), `checks` (Work4Me's checks kept failing after the review), `test` (the final tests failed after the review), or another kind such as `setup`, `agent` or `git`. `null` otherwise.
+- `review_passed`, `reviewed_commit`, `review_branch`: `review_passed` is `true` once Work4Me's review found every acceptance criterion covered. Its commit `reviewed_commit` is then on `review_branch` (`work4me/<jobId>`) in the project's repository, even when the job fails afterwards. A failed job never puts that change in the worktree. A person can read it on that branch.
+- `review_verdict`, `review_file`: the reviewer's own verdict (`approved` or `rejected`) and its notes. `rejected` with `outcome` `passed` means every acceptance criterion is covered but the reviewer flagged something else, such as the tests. Mention it in `risk_flags`.
 - `delivery`: `mode`, `branch`, `commits` (`[{"task": "T-001", "sha": ...}]`), `head` (the worktree's HEAD after delivery) and `uncommitted`. In `commit` mode, `uncommitted` is `false` and `head` is the one new commit: `<commitPrefix> T-001: <title>`. In `working_tree` mode, `head` is unchanged and the change is uncommitted.
-- `tasks`: Work4Me's task list. Work4Me delivers one task, `T-001`, with `id`, `title`, `status` (`done`), `commits` and `files` (the changed project files).
-- `ac_coverage`: the acceptance criteria Work4Me's own review says the change implements, already in `code_manifest.json` form: `[{"ac_id": "AC-1", "tasks": ["T-001"], "files": [...]}]`. Copy it as given into `code_manifest.json`. Do not add criteria. With `outcome` `passed`, it names every AC ID in the approved spec, because Work4Me does not accept a change that leaves one uncovered.
+- `tasks`: Work4Me's task list for your information. Work4Me delivers one task, `T-001`, with `id`, `title`, `status` (`done`), `commits` and `files` (the changed project files).
+- `ac_coverage`: the acceptance criteria Work4Me's own review says the change implements, already in `code_manifest.json` form: `[{"ac_id": "AC-1", "tasks": ["T-001"], "files": [...]}]`. Copy it as given. Do not add criteria. With `outcome` `passed`, it names every AC ID in the approved spec, because Work4Me does not accept a change that leaves one uncovered.
 - `lint` is `not_run`. `unit_tests` is `null`, because Work4Me reports whether each check passed, not test counts.
 - `implementation_result_path`: the same record as a JSON file, which adds the base, tested and delivered commits and the check commands.
 
 The delivered commit also adds `.e2e/implement/plan.md` and `.e2e/implement/spec.md`, which are Work4Me's record of what it was asked to do.
+
+## Write `code_manifest.json`
+
+Write only these keys. AI-SDLC records the branch, delivery mode and commit itself, and it rejects any other key:
+
+```json
+{
+  "tasks": [{"id": "T-001", "status": "done"}],
+  "ac_coverage": [{"ac_id": "AC-1", "tasks": ["T-001"], "files": ["src/..."]}],
+  "confidence": 0.8,
+  "risk_flags": []
+}
+```
+
+Each task has only `id` and `status`. Leave out `title`, `files` and `commits`, even though `tasks` in `provider_status` has them. Copy `ac_coverage` from `provider_status`. Do not write `branch`, `delivery_mode`, `commit_sha`, `pr_url`, `lint` or `unit_tests`.
+
