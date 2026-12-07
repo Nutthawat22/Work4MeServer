@@ -290,3 +290,69 @@ def test_temporary_bypass_goes_from_ac_review_to_success_without_testing(repo, w
             job.store.close()
 
     asyncio.run(run())
+
+
+def test_ac_check_passes_when_every_ac_is_covered_even_if_the_reviewer_rejects(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+    calls = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, _ = _agent(argv)
+        calls.append("implement" if edit else "review")
+        if edit:
+            (workspace / "feature.ts").write_text("export const x = 1\n")
+            return _text("Done")
+        return _text("The plan's test suite is thinner than asked.\nCOVERED: AC-1\nVERDICT: REJECTED")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert calls == ["implement", "review"]
+            assert final["result"]["acCoverage"] == ["AC-1"]
+            assert final["result"]["reviewVerdict"] == "rejected"
+            review = (workdir / "j1-attempt-1-review.md").read_text()
+            assert "thinner than asked" in review and "so the AC check passed" in review
+            assert final["result"]["reviewFile"] == str(workdir / "j1-attempt-1-review.md")
+            # The reviewer's findings travel with the committed change.
+            reviewed = final["result"]["reviewedCommit"]
+            assert "thinner than asked" in git("show", f"{reviewed}:.e2e/implement/spec.md", cwd=repo.path)
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_a_spec_without_ac_ids_still_needs_the_reviewers_approval(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    request = parse_request(submit_request(repo, "no-acs", testProfile="node-npm", testEnvRef=None,
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
+                                           specMd="# Specification\nExport invoices as CSV.\n"))
+    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+    reviews = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, _ = _agent(argv)
+        if edit:
+            (workspace / "feature.ts").write_text(f"turn {len(reviews)}\n")
+            return _text("Done")
+        reviews.append(argv)
+        return _text("COVERED: none\nVERDICT: REJECTED" if len(reviews) == 1 else "Fine.\nCOVERED: none\nVERDICT: APPROVED")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert len(reviews) == 2
+            assert final["result"]["reviewVerdict"] == "approved"
+        finally:
+            job.store.close()
+
+    asyncio.run(run())

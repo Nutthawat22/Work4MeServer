@@ -304,13 +304,18 @@ class OpenCodeExecutor:
                     "exactly VERDICT: APPROVED or VERDICT: REJECTED."
                 ),
             )
-            approved = review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED"
+            verdict = "approved" if review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED" else "rejected"
             missing = uncovered_criteria(claim.spec_md, review)
-            if approved and missing:
-                # Work4Me, not the reviewer, decides that every criterion is covered.
+            # Work4Me, not the reviewer's verdict, decides the AC check: it passes when the review
+            # names every acceptance criterion in the specification as covered. A specification
+            # without AC IDs falls back to the verdict.
+            approved = not missing if _CRITERION.search(claim.spec_md) else verdict == "approved"
+            if missing and verdict == "approved":
                 review = (f"{review}\n\nWork4Me: this approval leaves {', '.join(missing)} uncovered. "
                           "Implement every acceptance criterion in /input/spec.md.\nVERDICT: REJECTED")
-                approved = False
+            elif approved and verdict == "rejected":
+                review = (f"{review}\n\nWork4Me: the review covers every acceptance criterion, so the AC check "
+                          "passed. Its other findings above are kept for a person to read.")
             (session.inputs / "review.md").write_text(review, encoding="utf-8")
             review_file.write_text(review, encoding="utf-8")
             if approved:
@@ -319,7 +324,7 @@ class OpenCodeExecutor:
             raise AttemptFailure("review", f"OpenCode review rejected the candidate. See {review_file.name}",
                                  retryable=True)
         (self._state_dir / f"{claim.job_id}-coverage.json").write_text(
-            json.dumps(covered_criteria(review)), encoding="utf-8"
+            json.dumps({"covered": covered_criteria(review), "verdict": verdict}), encoding="utf-8"
         )
         reviewed = await commit_candidate(session.local, index=Path(session.local.repository) / "index",
                                           title="Work4Me reviewed implementation", review=review[:12000])
@@ -486,13 +491,19 @@ class OpenCodeExecutor:
                 raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True)
             ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
 
-    def _coverage(self, claim: Claim) -> list[str] | None:
-        """The AC IDs the approving review named, or None when no review record survives."""
+    def _review_record(self, claim: Claim) -> tuple[list[str] | None, str | None]:
+        """(AC IDs the passing review named, the reviewer's own verdict), or Nones when no record survives."""
         try:
             value = json.loads((self._state_dir / f"{claim.job_id}-coverage.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return None
-        return value if isinstance(value, list) and all(isinstance(v, str) for v in value) else None
+            return None, None
+        if isinstance(value, list):  # written before the verdict was recorded
+            value = {"covered": value, "verdict": "approved"}
+        covered = value.get("covered") if isinstance(value, dict) else None
+        verdict = value.get("verdict") if isinstance(value, dict) else None
+        if not (isinstance(covered, list) and all(isinstance(v, str) for v in covered)):
+            covered = None
+        return covered, verdict if verdict in ("approved", "rejected") else None
 
     async def run(self, ctx: AttemptContext) -> None:
         if ctx.claim.inputs["testProfile"] != "node-npm" or ctx.claim.inputs.get("testEnvRef") is not None:
@@ -542,6 +553,7 @@ class OpenCodeExecutor:
                     f"Work4Me tests {result} for {claim.job_id}\n\nunit: {unit} ({result})\n"
                     f"integration: {integration} ({result})\n",
                 )
+                covered, verdict = self._review_record(claim)
                 ctx.complete({
                     "branch": claim.result_branch,
                     "commit": tested,
@@ -552,7 +564,9 @@ class OpenCodeExecutor:
                     "integration": result,
                     "gitDelivered": True,
                     "fixture": False,
-                    "acCoverage": self._coverage(claim),
+                    "acCoverage": covered,
+                    "reviewVerdict": verdict,
+                    "reviewFile": str(self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"),
                 }, f"Published {'reviewed (tests bypassed)' if TEST_BYPASS else 'tested'} commit {tested} "
                    f"on {claim.result_branch}")
         except GitDeliveryError as exc:

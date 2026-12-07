@@ -330,6 +330,7 @@ class AiSdlcBridge(AcpBridge):
             "delivery": {"mode": None, "branch": None, "commits": [], "head": None, "uncommitted": None},
             "tasks": [], "ac_coverage": [], "checks": None, "lint": "not_run", "unit_tests": None,
             "failed_phase": None, "review_passed": False, "reviewed_commit": None, "review_branch": None,
+            "review_verdict": None, "review_file": None,
             "updated_at": None,
         }
 
@@ -471,7 +472,8 @@ class AiSdlcBridge(AcpBridge):
         self._update(job, status="done", phase="deliver", outcome="passed", error=None,
                      message=f"Delivered Work4Me job {job.job_id} at {delivery['head']}",
                      implementation_result_path=str(path), delivery=delivery, tasks=record["tasks"],
-                     ac_coverage=record["ac_coverage"], unit_tests=None, **review)
+                     ac_coverage=record["ac_coverage"], unit_tests=None, **review,
+                     review_verdict=result.get("reviewVerdict"), review_file=result.get("reviewFile"))
         self._say(session, f"Delivered Work4Me job {job.job_id}: {delivery['mode']} at {delivery['head']}")
 
     async def _call(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -526,6 +528,7 @@ class AiSdlcBridge(AcpBridge):
             "schema_version": 1, "provider": "work4me", "session_id": job.session_id, "job_id": job.job_id,
             "outcome": "passed", "base_commit": base.head, "reviewed_commit": result.get("reviewedCommit"),
             "tested_commit": candidate, "work4me_branch": result.get("branch"),
+            "review_verdict": result.get("reviewVerdict"), "review_file": result.get("reviewFile"),
             "delivered_head": delivery["head"], "delivery": delivery, "tasks": [task],
             "ac_coverage": [{"ac_id": c, "tasks": [TASK_ID], "files": files} for c in criteria],
             "ac_coverage_source": "work4me_review" if isinstance(covered, list) else None,
