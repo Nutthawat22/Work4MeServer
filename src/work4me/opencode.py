@@ -50,6 +50,18 @@ def covered_criteria(review: str) -> list[str]:
     return list(dict.fromkeys(_CRITERION.findall(lines[-1])))
 
 
+def review_excerpt(review: str, limit: int = 400) -> str:
+    """The review's first paragraph on one line, cut to `limit` characters: the reviewer's lead finding."""
+    paragraph = ""
+    for block in review.strip().split("\n\n"):
+        lines = [line.strip() for line in block.splitlines()
+                 if line.strip() and not line.strip().upper().startswith(("COVERED:", "VERDICT:"))]
+        if lines:
+            paragraph = " ".join(lines)
+            break
+    return paragraph if len(paragraph) <= limit else paragraph[:limit - 1].rstrip() + "…"
+
+
 def uncovered_criteria(spec: str, review: str) -> list[str]:
     """AC IDs the specification names that the review's `COVERED:` line does not, in specification order."""
     covered = set(covered_criteria(review))
@@ -277,6 +289,8 @@ class OpenCodeExecutor:
         review_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
         unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
         review = ""
+        uses_criteria = bool(_CRITERION.search(claim.spec_md))
+        history: list[dict[str, object]] = []
         for review_round in range(1, REVIEW_ROUNDS + 1):
             ctx.progress("implement", f"Implementation turn {review_round} with {self._coding_model}")
             correction = "Read /input/review.md and address the concrete findings in the current edits. " if review else ""
@@ -309,7 +323,18 @@ class OpenCodeExecutor:
             # Work4Me, not the reviewer's verdict, decides the AC check: it passes when the review
             # names every acceptance criterion in the specification as covered. A specification
             # without AC IDs falls back to the verdict.
-            approved = not missing if _CRITERION.search(claim.spec_md) else verdict == "approved"
+            approved = not missing if uses_criteria else verdict == "approved"
+            covered = covered_criteria(review)
+            history.append({"round": review_round, "passed": approved, "reviewerVerdict": verdict,
+                            "covered": covered, "missing": missing if uses_criteria else []})
+            outcome = "passed" if approved else "failed"
+            if uses_criteria:
+                ctx.progress("integrate", f"AC check round {review_round} of {REVIEW_ROUNDS} {outcome}: "
+                                          f"covered {', '.join(covered) or 'none'}; "
+                                          f"missing {', '.join(missing) or 'none'}; reviewer verdict {verdict}")
+            else:
+                ctx.progress("integrate", f"Review round {review_round} of {REVIEW_ROUNDS} {outcome}: "
+                                          f"reviewer verdict {verdict} (the specification names no AC IDs)")
             if missing and verdict == "approved":
                 review = (f"{review}\n\nWork4Me: this approval leaves {', '.join(missing)} uncovered. "
                           "Implement every acceptance criterion in /input/spec.md.\nVERDICT: REJECTED")
@@ -321,8 +346,26 @@ class OpenCodeExecutor:
             if approved:
                 break
         else:
-            raise AttemptFailure("review", f"OpenCode review rejected the candidate. See {review_file.name}",
-                                 retryable=True)
+            findings = review_excerpt(review)
+            if uses_criteria:
+                message = (f"AC check failed after {REVIEW_ROUNDS} review rounds: {', '.join(missing)} not covered "
+                           f"(covered: {', '.join(covered) or 'none'})")
+            else:
+                message = (f"Review rejected the candidate after {REVIEW_ROUNDS} rounds "
+                           "(the specification names no AC IDs, so the reviewer's verdict decides)")
+            if findings:
+                message += f". Reviewer: {findings.rstrip('.')}"
+            message += f". Full review: {review_file}"
+            raise AttemptFailure("review", message, retryable=True, details={
+                "check": "acceptance_criteria" if uses_criteria else "review_verdict",
+                "rounds": REVIEW_ROUNDS,
+                "missingCriteria": missing if uses_criteria else [],
+                "coveredCriteria": covered,
+                "reviewerVerdict": verdict,
+                "findings": findings,
+                "reviewFile": str(review_file),
+                "roundHistory": history,
+            })
         (self._state_dir / f"{claim.job_id}-coverage.json").write_text(
             json.dumps({"covered": covered_criteria(review), "verdict": verdict}), encoding="utf-8"
         )

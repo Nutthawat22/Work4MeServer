@@ -27,12 +27,15 @@ T = TypeVar("T")
 class AttemptFailure(Exception):
     """An executor's classified failure. The runner records it and fails the attempt."""
 
-    def __init__(self, kind: str, message: str, *, retryable: bool, stage: str | None = None) -> None:
+    def __init__(self, kind: str, message: str, *, retryable: bool, stage: str | None = None,
+                 details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.retryable = retryable
         self.stage = stage
+        #: Structured facts about the failure, stored on the error as `details` when given.
+        self.details = details
 
 
 class AttemptContext:
@@ -175,7 +178,7 @@ class JobRunner:
                 self._cancel_requested = None
                 await self._fail(ctx, "cancelled", f"Cancelled by the caller ({failure.message})", True, None)
                 return
-            await self._fail(ctx, failure.kind, failure.message, failure.retryable, failure.stage)
+            await self._fail(ctx, failure.kind, failure.message, failure.retryable, failure.stage, failure.details)
             return
         except Exception as exc:
             log.exception("%s attempt %d raised an unclassified error", claim.job_id, claim.attempt)
@@ -186,15 +189,19 @@ class JobRunner:
             return
         log.info("%s attempt %d complete", claim.job_id, claim.attempt)
 
-    async def _fail(self, ctx: AttemptContext, kind: str, message: str, retryable: bool, stage: str | None) -> None:
+    async def _fail(self, ctx: AttemptContext, kind: str, message: str, retryable: bool, stage: str | None,
+                    details: dict[str, Any] | None = None) -> None:
         try:
             await self._persist(
                 f"record the failure of {ctx.job_id} attempt {ctx.attempt}",
                 lambda: self._store.fail_attempt(
-                    ctx.claim.job_no, ctx.claim.attempt, kind=kind, message=message, retryable=retryable, stage=stage
+                    ctx.claim.job_no, ctx.claim.attempt, kind=kind, message=message, retryable=retryable, stage=stage,
+                    details=details,
                 ),
             )
             log.info("%s attempt %d failed (%s): %s", ctx.job_id, ctx.attempt, kind, message)
+            if details:
+                log.info("%s attempt %d failure details: %s", ctx.job_id, ctx.attempt, json.dumps(details))
         except StaleAttempt as exc:
             log.warning("%s: %s", ctx.job_id, exc)
 

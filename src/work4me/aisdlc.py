@@ -346,7 +346,7 @@ class AiSdlcBridge(AcpBridge):
             "implementation_result_path": None,
             "delivery": {"mode": None, "branch": None, "commits": [], "head": None, "uncommitted": None},
             "tasks": [], "ac_coverage": [], "checks": None, "lint": "not_run", "unit_tests": None,
-            "failed_phase": None, "review_passed": False, "reviewed_commit": None, "review_branch": None,
+            "failed_phase": None, "error_details": None, "review_passed": False, "reviewed_commit": None, "review_branch": None,
             "review_verdict": None, "review_file": None,
             "updated_at": None,
         }
@@ -468,7 +468,7 @@ class AiSdlcBridge(AcpBridge):
                 reason += (f". The change passed review and is on branch {review['review_branch']} at {reviewed}; "
                            "it was not delivered to the worktree")
             self._update(job, status="done", phase=snapshot.get("stage"), outcome="failed", error=reason,
-                         message=reason, failed_phase=kind, **review)
+                         message=reason, failed_phase=kind, error_details=error.get("details"), **review)
             self._say(session, reason)
             return
         result = snapshot.get("result") or {}

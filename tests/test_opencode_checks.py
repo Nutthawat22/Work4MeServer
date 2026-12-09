@@ -356,3 +356,45 @@ def test_a_spec_without_ac_ids_still_needs_the_reviewers_approval(repo, workdir,
             job.store.close()
 
     asyncio.run(run())
+
+
+def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    request = parse_request(submit_request(repo, "missing-acs", testProfile="node-npm", testEnvRef=None,
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
+                                           specMd="# Specification\n- AC-1 Export\n- AC-2 Retry\n- AC-3 Undo\n"))
+    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+
+    async def execution(*argv, timeout):
+        edit, workspace, _ = _agent(argv)
+        if edit:
+            (workspace / "feature.ts").write_text("export const x = 1\n")
+            return _text("Done")
+        return _text("AC-2 is missing when the export fails.\nThe header is fine.\n\nOther notes.\n"
+                     "COVERED: AC-1\nVERDICT: REJECTED")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "failed" and final["retryable"] is True
+            error = final["error"]
+            assert error["kind"] == "review"
+            assert error["message"].startswith("AC check failed after 3 review rounds: AC-2, AC-3 not covered "
+                                               "(covered: AC-1). Reviewer: AC-2 is missing when the export fails. "
+                                               "The header is fine. Full review: ")
+            details = error["details"]
+            assert details["missingCriteria"] == ["AC-2", "AC-3"] and details["coveredCriteria"] == ["AC-1"]
+            assert details["reviewerVerdict"] == "rejected"
+            assert details["reviewFile"] == str(workdir / "j1-attempt-1-review.md")
+            assert [r["missing"] for r in details["roundHistory"]] == [["AC-2", "AC-3"]] * 3
+            messages = job.messages()
+            assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2, AC-3; reviewer verdict rejected"
+                    in messages)
+            assert messages[-1].startswith("Failed (review, retryable): AC check failed after 3 review rounds")
+        finally:
+            job.store.close()
+
+    asyncio.run(run())

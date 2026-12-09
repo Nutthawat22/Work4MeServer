@@ -513,12 +513,15 @@ class Store:
         message: str,
         retryable: bool,
         stage: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> int:
         with self._write() as db:
             job = self._running_job(db, job_no, attempt)
             if stage not in STAGES:
                 stage = job["stage"] or RESUME_STAGE[job["checkpoint"]]
-            error = {"kind": kind, "message": message}
+            error: dict[str, Any] = {"kind": kind, "message": message}
+            if details:
+                error["details"] = details
             now = utc_now()
             db.execute(
                 "UPDATE jobs SET state = ?, stage = ?, error_json = ?, retryable = ? WHERE job_no = ?",
