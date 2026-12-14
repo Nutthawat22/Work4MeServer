@@ -76,6 +76,10 @@ class AttemptContext:
     def begin_stack(self, execution_id: str, engine: str) -> str:
         return self._store.begin_stack(self.claim.job_no, self.attempt, execution_id, engine)
 
+    def pending_stacks(self) -> dict[str, str]:
+        return {token: engine for token, engine in self._store.pending_stacks().items()
+                if f"-{self.job_id}-" in token}
+
     def finish_stack(self, token: str) -> None:
         self._store.finish_stack(token)
 

@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from .model import utc_now
+from .order_evidence import valid_stack_evidence
 from .runner import AttemptContext, AttemptFailure
 
 SUITES = ("unit", "integration")
@@ -23,10 +24,16 @@ class ResolvedProfile:
     name: str
     image: str
     environment_ref: str | None
+    postgres: str | None = None
+    verifier: str | None = None
 
     @property
     def digest(self) -> str:
-        settings = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        values = asdict(self)
+        if self.postgres is None and self.verifier is None:
+            # Preserve the existing node-npm digest across upgrades.
+            del values["postgres"], values["verifier"]
+        settings = json.dumps(values, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(settings.encode()).hexdigest()
 
 
@@ -47,6 +54,8 @@ class SuiteReceipt:
     elapsed_ms: int
     exit_code: int
     output: str
+    failure_id: str | None = None
+    stack: dict[str, Any] | None = None
 
     def record(self) -> dict[str, Any]:
         return {
@@ -56,6 +65,8 @@ class SuiteReceipt:
             "image": self.profile.image, "testEnvRef": self.profile.environment_ref,
             "startedAt": self.started_at, "elapsedMs": self.elapsed_ms,
             "exitCode": self.exit_code, "output": self.output,
+            **({"failureId": self.failure_id} if self.failure_id else {}),
+            **({"stack": self.stack} if self.stack else {}),
         }
 
 
@@ -126,6 +137,10 @@ def require_final_receipts(ctx: AttemptContext, run: SuiteRun, candidate: str, p
                 or type(receipt.get("exitCode")) is not int or receipt["exitCode"] != 0
                 or any(key not in receipt or receipt[key] != value for key, value in expected.items())):
             raise invalid
+        if profile.name == "node-postgres" and suite == "integration":
+            if (ctx.pending_stacks() or "failureId" in receipt
+                    or not valid_stack_evidence(receipt.get("stack"), profile.postgres, profile.verifier)):
+                raise invalid
         pending.remove(suite)
     if pending:
         raise invalid

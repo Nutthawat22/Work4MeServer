@@ -22,14 +22,16 @@ async function rows(key) {
 }
 
 const passed = [];
+const failedCheck = Symbol("reported assertion");
 function check(ac, actual, expected) {
   try {
     assert.deepEqual(actual, expected);
     passed.push(ac);
   } catch (error) {
-    console.log(JSON.stringify({ passed, failed: ac, actual, expected }));
+    if (!(error instanceof assert.AssertionError)) throw error;
+    console.log(JSON.stringify({ passed, failed: ac, category: "assertion", actual, expected }));
     process.exitCode = 1;
-    throw error;
+    throw failedCheck;
   }
 }
 
@@ -67,6 +69,8 @@ try {
       [[...Array(9).fill(200), 201], Array(10).fill(winner), [winner]]);
     console.log(JSON.stringify({ passed, original }));
   }
+} catch (error) {
+  if (error !== failedCheck) throw error;
 } finally {
   await db.end();
 }

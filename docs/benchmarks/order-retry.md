@@ -1,6 +1,6 @@
 # Benchmark 01 — Retrying an order
 
-Original task for the [application-stack testing plan](../application-stack-testing.md). Phase 1 provides a standalone Docker benchmark. Daemon profile selection, automated repair and Git delivery are later milestones.
+Original task for the [application-stack testing plan](../application-stack-testing.md). Phase 1 provides a standalone Docker benchmark. The internal [Phase 4 repair control](../../tests/test_stack_repair.py) runs this task through automated repair and Git delivery with scripted model responses. Public profile selection remains pending.
 
 ## Run the controls
 
@@ -47,16 +47,16 @@ Send the following JSON to `POST /orders` twice with the content type set to `ap
 | AC-5 | Send ten identical requests concurrently using another fresh request ID | Exactly one 201 and nine 200 responses, all with the same order ID. Exactly one matching row exists. |
 | AC-6 | Restart only the API, keep the same database, wait for readiness and repeat the first request | HTTP 200 with the original ID and no additional row. |
 
-The verifier generates fresh IDs for repeated runs and checks rows through an independent read-only SQL connection. The standalone supervisor coordinates AC-6 until daemon integration lands. Never expose the Docker socket to the application or the client. The restart happens within one execution. A new staged check, confirmation run or final verification starts with a clean database.
+The verifier generates fresh IDs for repeated runs and checks rows through an independent read-only SQL connection. The standalone harness and internal stack supervisor each coordinate AC-6 outside the application. Never expose the Docker socket to the application or the client. The restart happens within one execution. A new staged check, confirmation run or final verification starts with a clean database.
 
 ## How to judge the run
 
-Phase 1 runs the negative and positive controls. The remaining controls and branch checks apply when the daemon integration is available.
+Phase 1 runs the negative and positive controls. Phase 4 exercises the repair, readiness retry and branch checks with `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack_repair.py`. The readiness control targets a closed API port after the database starts.
 
 - **Negative control** — The unmodified application returns a second 201 and creates a duplicate. The verifier must report AC-2 even if the project's own tests pass.
 - **Positive control** — A reference implementation enforces uniqueness in PostgreSQL and handles concurrent conflicts transactionally. All six checks must pass. Accept any implementation meeting the same observable contract.
 - **Repair control** — Script a first edit that only handles sequential retries in memory. Confirm a failure after restart, then apply the reference fix in one repair turn. Require a review and fresh final suites on the delivered SHA.
-- **Setup control** — Prevent database readiness, then restore it and retry. Require a setup failure with zero repair charges and no leaked resources.
+- **Setup control** — Prevent service readiness, then restore it and retry. Require a setup failure with zero repair charges and no leaked resources.
 - **Live benchmark** — Record first-pass success, final success, failed ACs, repairs used, elapsed time and resource cleanup. A first-pass solution counts as a success. Keep scripted controls separate from live-model results.
 
 Pass only when the existing unit tests, submitted integration command and independent verifier all pass, the tested SHA equals the published Work4Me branch head, and all owned resources are gone. Report infrastructure failures separately from model failures.

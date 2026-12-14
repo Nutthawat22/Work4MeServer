@@ -58,7 +58,7 @@ The daemon owns the profile and Docker arguments. Start with a built-in manifest
 
 ## Phase 3 runtime and recovery
 
-The internal [stack supervisor](../src/work4me/stack.py) accepts a fresh execution ID, resolved local image IDs and a disposable Git-free export containing locked dependencies. Each Node container copies its read-only input to private temporary storage. The database uses a 512 MiB temporary data directory. The API, setup commands and independent verifier have separate roles. Only the verifier receives read-only SQL access. The submitted client receives the API URL. The supervisor returns per-step outcomes after cleanup. Phase 4 will interpret them for repair and delivery.
+The internal [stack supervisor](../src/work4me/stack.py) accepts a fresh execution ID, resolved local image IDs and a disposable Git-free export containing locked dependencies. Each Node container copies its read-only input to private temporary storage. The database uses a 512 MiB temporary data directory. The API, setup commands and independent verifier have separate roles. Only the verifier receives read-only SQL access. The submitted client receives the API URL. The supervisor returns per-step outcomes after cleanup. The internal Phase 4 executor interprets these outcomes for repair and delivery.
 
 Before creating a network, Work4Me records the Docker engine ID and an ownership token in SQLite. The token combines the state database identity, job, attempt and execution ID. Docker resources carry the token as the `work4me.stack` label. Cleanup checks names and labels, removes containers by ID before the network and verifies an empty inventory. Cleanup has a separate 30-second timeout. The daemon repeats unfinished cleanup under its state lock before reconciling interrupted jobs. A state database without pending stacks requires no Docker connection at startup.
 
@@ -72,6 +72,24 @@ WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack.py
 
 The restart test injects a test executor into a separate daemon process, kills it after Docker creates the database but before the executor receives its ID, and restarts the daemon against the same state directory. It checks that the interrupted job is retryable and an unrelated container survives. The profile is still unavailable through ordinary ACP and AI-SDLC requests.
 
+## Phase 4 repair and delivery
+
+The [stack suite executor](../src/work4me/stack_suites.py) connects the order benchmark to the existing OpenCode job runner. An embedding host supplies the trusted benchmark directory to `OpenCodeExecutor` through its `order_benchmark` argument. The ordinary daemon leaves this unset until Phase 5. The runner rejects a stack job before coding when the trusted benchmark is absent, testing is disabled or a named environment is requested.
+
+The executor prepares a private verifier from the host's script, package manifest and lockfile once per attempt. These inputs stay outside the agent checkout. Unit tests run offline. Each staged check, confirmation and final integration run starts a new network, database and API. The submitted client must pass before the independent verifier runs. The verifier checks AC-1 through AC-5, restarts the API through the supervisor and checks AC-6 against the original order.
+
+The [evidence classifier](../src/work4me/order_evidence.py) recognizes explicit verifier assertions and named Node TAP assertion failures. The supervisor probes the API again after a failed command. An unhealthy service, invalid report or ambiguous failure ends the attempt for inspection without charging another repair. Confirm final assertions by suite, exit code and stable failure ID across two fresh executions. A different failure requires a retry. An unchanged candidate with repeated identical failures still triggers the existing stall limit.
+
+Each integration receipt records the PostgreSQL image ID, verifier digest, ordered step outcomes and timings, passed criteria and cleanup status. Delivery checks these in addition to the normal receipt pair and blocks if an execution for this job still needs cleanup. On retry, the runner reconciles leftover ownership records before preparing another stack.
+
+Run the [repair controls](../tests/test_stack_repair.py) with the same prerequisites as Phase 3.
+
+```sh
+WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack_repair.py
+```
+
+The Docker control runs a scripted coding agent and reviewer with real Git, SQLite, npm, Node and PostgreSQL. It points the first readiness probe at a closed port, retries the reviewed commit, detects the in-memory implementation losing state after restart, applies one repair and compares both final receipt SHAs with the published branch. This exercises the job runner directly. Public profile selection and a live-model benchmark remain Phase 5 work.
+
 ## Implementation order and exit criteria
 
 | Step | Deliverable | Evidence required before moving on |
@@ -79,7 +97,7 @@ The restart test injects a test executor into a separate daemon process, kills i
 | 1. Establish the benchmark (verified) | Check in a minimal npm fixture, locked dependencies, migrations, seed, external verifier and known-good patch. | The untouched baseline fails the duplicate-order assertion while health and existing tests pass. The reference patch passes twice with fresh data. |
 | 2. Extract suite execution (implemented for node-npm) | Introduce the profile interface and structured receipts. Route both current execution paths through it. | Existing offline tests and the real Docker repair test still pass. Reject mismatched SHA, profile or suite receipts. |
 | 3. Supervise the stack (internal implementation) | Implement the Docker lifecycle, timeouts, ownership journal and restart reconciliation. | Run the reference patch on real Docker. Cancel during startup and during tests, kill the daemon after resource creation, then restart. Verify zero owned leftovers and an unrelated control container remains running. |
-| 4. Connect repair and delivery | Feed structured stack evidence into checks and final verification. Bind delivery to verified receipts. | Script a faulty implementation and one successful repair. Verify exactly one charge, an unchanged reviewed parent, fresh data on every run and matching final SHAs. Break readiness, correct setup and retry with zero extra charges. |
+| 4. Connect repair and delivery (internal implementation) | Feed structured stack evidence into checks and final verification. Bind delivery to verified receipts. | Script a faulty implementation and one successful repair. Verify exactly one charge, an unchanged reviewed parent, fresh data on every run and matching final SHAs. Break readiness, correct setup and retry with zero extra charges. |
 | 5. Expose and validate | Enable explicit profile selection through ACP and AI-SDLC, update client guidance and add an opt-in Docker test lane. | Submit the benchmark through ACP, reconnect and inspect receipts. Run through AI-SDLC and verify the delivered tree. Separately report a live OpenCode run, including model, elapsed time, repair count and outcome. |
 
 Keep the profile opt-in until these checks pass. Disable new stack admissions if rollout fails, while retaining cleanup and recovery for existing executions. Later milestones can add browser clients, separate frontend services and other databases after a real target project establishes their requirements.

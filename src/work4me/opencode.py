@@ -21,6 +21,8 @@ from .model import DOCUMENT_PATHS, checkpoint_index
 from .process import ProcessTimeout, run_process as _process
 from .profiles import SUITES, OfflineNodeExecutor, SuiteExecutor, SuiteRun, require_final_receipts
 from .runner import AttemptContext, AttemptFailure
+from .stack import Docker, StackError, StackImages, cleanup
+from .stack_suites import StackExecutor
 from .store import Claim
 
 _PROFILE_CONFIG = Path("config/opencode/work4me.json")
@@ -126,7 +128,9 @@ class _Session:
 class OpenCodeExecutor:
     """Opt-in Node pilot. Runs one implementer and a separate read-only review."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, order_benchmark: Path | None = None) -> None:
+        # Only a trusted host can select this fixture. Never resolve it from a submitted checkout.
+        self._order_benchmark = order_benchmark
         assert settings.coding_model is not None
         self._coding_model = settings.coding_model
         self._review_model = settings.orchestrator_model or settings.coding_model
@@ -385,6 +389,9 @@ class OpenCodeExecutor:
             findings = re.split(r"(?m)^## ", report)
             failed_sections = sorted(section for section in findings[1:]
                                      if re.search(r"\b(failed|rejected|required)\b", section.partition("\n")[0]))
+            if suites.profile.name == "node-postgres":
+                # Independent benchmark runs generate new request IDs even for unchanged code.
+                failed_sections = [_stable_failure(section) for section in failed_sections]
             failure = (kind, candidate, failed_sections)
             unchanged = unchanged + 1 if failure == previous_failure else 0
             reserved = None if unchanged >= 2 else ctx.dispatch_repair(CHECK_FIX_ROUNDS)
@@ -469,7 +476,7 @@ class OpenCodeExecutor:
                 code = details["exitCode"]
                 reports.append(f"\n## Final {suite}: `{command}` failed (exit {code})\n\n"
                                + _fence(details["output"]))
-                signature = (suite, code, details["output"])
+                signature = (suite, code, details.get("failureId") or details["output"])
                 if previous == signature:
                     return "test", "".join(reports), suite, None
                 if previous is not None:
@@ -621,7 +628,7 @@ class OpenCodeExecutor:
                 kind = "setup" if code in _CONTAINER_FAILURES else "test"
                 raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True, stage="test",
                                      details={"suite": suite, "command": list(receipt.command),
-                                              "exitCode": code, "output": output})
+                                              "exitCode": code, "output": output, "failureId": receipt.failure_id})
             ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
 
     def _review_record(self, claim: Claim) -> tuple[list[str] | None, str | None]:
@@ -648,10 +655,39 @@ class OpenCodeExecutor:
                 reports.append((int(attempt), path))
         return str(max(reports)[1]) if reports else None
 
+    async def _stack_executor(self, ctx: AttemptContext, root: Path) -> StackExecutor:
+        assert self._order_benchmark is not None
+        docker = Docker()
+        for token, engine in ctx.pending_stacks().items():
+            try:
+                await cleanup(docker, token, engine)
+            except StackError as exc:
+                raise AttemptFailure("cleanup", str(exc), retryable=True, stage="test") from exc
+            ctx.finish_stack(token)
+        try:
+            images = await StackImages.resolve(docker, self._image)
+        except StackError as exc:
+            raise AttemptFailure("setup", str(exc), retryable=True, stage="test") from exc
+        verifier = root / "verifier"
+        verifier.mkdir()
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(self._order_benchmark / "app" / name, verifier / name)
+        code, output = await self._install(verifier, images.node)
+        if code:
+            raise AttemptFailure("setup", "Cannot install locked verifier dependencies", retryable=True,
+                                 stage="test", details={"exitCode": code, "output": output})
+        shutil.copyfile(self._order_benchmark / "verify.mjs", verifier / "verify.mjs")
+        return StackExecutor(ctx, images, docker, self._docker, verifier)
+
     async def run(self, ctx: AttemptContext) -> None:
-        if ctx.claim.inputs["testProfile"] != "node-npm":
-            raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm", retryable=False)
+        profile = ctx.claim.inputs["testProfile"]
         ref = ctx.claim.inputs.get("testEnvRef")
+        if profile == "node-postgres" and self._order_benchmark is not None:
+            if self._test_bypass or ref is not None:
+                raise AttemptFailure("setup", "The order benchmark requires testing and its own environment",
+                                     retryable=False)
+        elif profile != "node-npm":
+            raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm", retryable=False)
         if ref is not None and self._test_bypass:
             raise AttemptFailure("setup", "testEnvRef requires WORK4ME_OPENCODE_TESTS=true", retryable=True)
         claim = ctx.claim
@@ -679,8 +715,12 @@ class OpenCodeExecutor:
                     checkpoint("test", "tests_passed", f"Testing bypassed by configuration: no command ran on {reviewed}")
                     result = "bypassed"
                 else:
-                    environment = self._test_environment(ref, root) if ref is not None else None
-                    suites = OfflineNodeExecutor(ctx, await self._image_id(), environment, self._docker)
+                    suites: SuiteExecutor
+                    if profile == "node-postgres":
+                        suites = await self._stack_executor(ctx, root)
+                    else:
+                        environment = self._test_environment(ref, root) if ref is not None else None
+                        suites = OfflineNodeExecutor(ctx, await self._image_id(), environment, self._docker)
                     candidate, verified = await self._test_loop(ctx, root, reviewed, suites, checkpoint)
                     checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
                     result = "passed"
@@ -717,6 +757,11 @@ class OpenCodeExecutor:
             raise AttemptFailure("git", str(exc), retryable=True) from exc
         except (OSError, ProcessTimeout) as exc:
             raise AttemptFailure("setup", str(exc), retryable=True) from exc
+
+
+def _stable_failure(section: str) -> str:
+    identity = re.search(r"(?m)^Failure ID: (assertion:[^\n]+)$", section)
+    return section.partition("\n")[0] + identity.group(1) if identity else section
 
 
 def _digest(path: Path) -> str | None:

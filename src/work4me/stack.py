@@ -18,7 +18,7 @@ from .store import Store
 LABEL = "work4me.stack"
 BASE_URL = "http://api:3000"
 # Cleanup order also defines the only resource names that recovery may remove.
-ROLES = ("recheck", "verify", "client", "probe2", "probe", "api", "seed", "migrate", "db")
+ROLES = ("diagnose", "recheck", "verify", "client", "probe2", "probe", "api", "seed", "migrate", "db")
 TOKEN = re.compile(r"[0-9a-f]{32}-j[0-9]+-a[0-9]+-[0-9a-f]{32}")
 
 
@@ -257,6 +257,9 @@ class NodePostgresStack:
                                           {"BASE_URL": BASE_URL}, limit=230)
                 if client and not client.exit_code and verify:
                     await verify(self)
+                if self.steps[-1].exit_code:
+                    # A lost service must not spend a code repair on a client-side symptom.
+                    await self._ready("diagnose")
                 return self.steps
         except (StackError, TimeoutError) as exc:
             logs = {}
