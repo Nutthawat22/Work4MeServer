@@ -263,7 +263,7 @@ def test_correcting_a_test_env_value_retries_without_a_repair(repo, workdir, mon
         assert environment.stat().st_mode & 0o777 == 0o600
         assert not environment.is_relative_to(_mount(argv))
         assert not (_mount(argv) / environment.name).exists()
-        return 0, b"", b""
+        return 0, b"mode=sandbox", b""
 
     monkeypatch.setattr("work4me.opencode._process", execution)
 
@@ -290,6 +290,14 @@ def test_correcting_a_test_env_value_retries_without_a_repair(repo, workdir, mon
             assert final["repairRoundsUsed"] == 0
             assert agents == ["implement", "review"]
             assert commands.count("lint") == commands.count("build") == 2
+            result = final["result"]
+            receipts = job.store.suite_receipts(1, 2, result["testExecutionId"])
+            assert {r["suite"] for r in receipts} == {"unit", "integration"}
+            for receipt in receipts:
+                assert receipt["phase"] == "final" and receipt["revision"] == result["commit"]
+                assert receipt["profileDigest"] == result["profileDigest"]
+                assert receipt["output"] == "mode=[redacted]" and receipt["testEnvRef"] == "billing"
+                assert receipt["elapsedMs"] >= 0 and receipt["exitCode"] == 0
             assert git("rev-parse", f"{final['result']['commit']}^", cwd=repo.path) == reviewed
         finally:
             job.store.close()
@@ -421,6 +429,7 @@ def test_explicit_bypass_goes_from_ac_review_to_success_without_testing(repo, wo
             assert final["state"] == "complete", final
             assert calls == ["implement", "review"]
             assert final["result"]["unit"] == final["result"]["integration"] == "bypassed"
+            assert "testExecutionId" not in final["result"] and "profileDigest" not in final["result"]
             assert final["result"]["acCoverage"] == ["AC-1"]
             tested = final["result"]["commit"]
             assert git("rev-parse", f"{tested}^", cwd=repo.path) == final["result"]["reviewedCommit"]
@@ -576,6 +585,21 @@ def test_real_docker_repair_and_delivery(repo, workdir, monkeypatch):
             assert final["repairRoundsUsed"] == 1 and len(reviews) == 2
             head = git("rev-parse", "work4me/j1", cwd=repo.path)
             assert head == result["commit"] == result["testedCommit"]
+            records = [json.loads(row[0]) for row in job.store._db.execute("SELECT receipt_json FROM suite_receipts")]
+            staged = [r for r in records if r["phase"] == "staged"]
+            assert len(staged) == 4 and any(r["exitCode"] != 0 for r in staged)
+            # Lockfile synchronization precedes the first check. Its tree is a private
+            # candidate, which can already differ from the reviewed parent.
+            trees = git("for-each-ref", "--format=%(tree)", "refs/work4me/candidates/", cwd=repo.path).splitlines()
+            assert len(set(trees)) == 2 and {r["revision"] for r in staged} == set(trees)
+            delivered_tree = git("rev-parse", f"{head}^{{tree}}", cwd=repo.path)
+            assert {r["suite"] for r in staged if r["revision"] == delivered_tree and r["exitCode"] == 0} == {
+                "unit", "integration",
+            }
+            assert result["testExecutionId"] not in {r["executionId"] for r in staged}
+            receipts = job.store.suite_receipts(1, 1, result["testExecutionId"])
+            assert {r["suite"] for r in receipts} == {"unit", "integration"}
+            assert all(r["revision"] == head and r["exitCode"] == 0 for r in receipts)
             assert git("show", f"{head}:answer.js", cwd=repo.path) == "module.exports = 42"
             assert git("show", f"{head}^:answer.js", cwd=repo.path) == "module.exports = 41"
             for suite in ("unit", "integration"):
@@ -680,3 +704,46 @@ def test_unverified_repairs_never_advance_reviewed_branch(repo, workdir, monkeyp
             job.store.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("revision", "wrong-sha"), ("testProfile", "other"), ("profileDigest", "wrong"),
+    ("image", "other-image"), ("suite", "unit"), ("command", ["other"]),
+    ("phase", "staged"), ("exitCode", 1), ("executionId", "other"),
+    ("testEnvRef", "other"), ("missing", None), ("changed_before_publish", None),
+])
+def test_mismatched_receipts_block_delivery(repo, workdir, monkeypatch, field, value):
+    request, settings = _setup(repo, workdir, monkeypatch)
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            edit, workspace, _ = _agent(argv)
+            if edit:
+                (workspace / "feature.ts").write_text("export const x = 1\n")
+            return _text(APPROVED)
+        return 0, b"sha256:image", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+    job = Job(repo, workdir, request, settings)
+    read = job.store.suite_receipts
+    reads = []
+
+    def altered(*args):
+        receipts = read(*args)
+        reads.append(args)
+        if field == "changed_before_publish" and len(reads) == 1:
+            return receipts
+        if field in ("missing", "changed_before_publish"):
+            return receipts[:1]
+        next(r for r in receipts if r["suite"] == "integration")[field] = value
+        return receipts
+
+    monkeypatch.setattr(job.store, "suite_receipts", altered)
+    try:
+        final = asyncio.run(job.attempt())
+        assert final["state"] == "failed" and final["error"]["kind"] == "verification", final
+        assert final["repairRoundsUsed"] == 0 and final["retryable"]
+        assert git("rev-parse", "work4me/j1", cwd=repo.path) == final["reviewedCommit"]
+        assert final["checkpoint"] == ("tests_passed" if field == "changed_before_publish" else "candidate_committed")
+    finally:
+        job.store.close()

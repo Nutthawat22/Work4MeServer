@@ -73,6 +73,12 @@ class AttemptContext:
             self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, candidate)
         return candidate
 
+    def record_receipt(self, receipt: dict[str, Any]) -> None:
+        self._store.record_receipt(self.claim.job_no, self.attempt, receipt)
+
+    def suite_receipts(self, execution_id: str) -> list[dict[str, Any]]:
+        return self._store.suite_receipts(self.claim.job_no, self.attempt, execution_id)
+
     def git_candidate(self) -> str | None:
         return self._store.git_candidate(self.claim.job_no)
 

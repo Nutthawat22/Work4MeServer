@@ -34,7 +34,19 @@ from .model import (
 )
 from .protocol import RetryRequest, SubmitRequest, canonical_json, submit_inputs
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+_RECEIPTS = """
+CREATE TABLE suite_receipts (
+    job_no INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    execution_id TEXT NOT NULL,
+    suite TEXT NOT NULL CHECK (suite IN ('unit', 'integration')),
+    receipt_json TEXT NOT NULL,
+    PRIMARY KEY (job_no, attempt, execution_id, suite),
+    FOREIGN KEY (job_no, attempt) REFERENCES attempts (job_no, attempt)
+)
+"""
 
 
 def _in(values: tuple[str, ...]) -> str:
@@ -86,6 +98,7 @@ CREATE TABLE attempts (
     PRIMARY KEY (job_no, attempt)
 );
 CREATE INDEX attempts_by_state ON attempts (state);
+{_RECEIPTS};
 
 CREATE TABLE requests (
     request_id TEXT PRIMARY KEY,
@@ -207,6 +220,10 @@ class Store:
                 return
             row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             version = int(row["value"]) if row else None
+            if version == 1:
+                db.execute(_RECEIPTS)
+                db.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+                return
             if version != SCHEMA_VERSION:
                 raise RuntimeError(f"unsupported state database schema version {version}; expected {SCHEMA_VERSION}")
 
@@ -448,6 +465,22 @@ class Store:
         if job is None or job["state"] != RUNNING or job["current_attempt"] != attempt:
             raise StaleAttempt(f"{format_job_id(job_no)} attempt {attempt} is no longer running")
         return job
+
+    def record_receipt(self, job_no: int, attempt: int, receipt: dict[str, Any]) -> None:
+        with self._write() as db:
+            self._running_job(db, job_no, attempt)
+            db.execute(
+                "INSERT INTO suite_receipts (job_no, attempt, execution_id, suite, receipt_json) VALUES (?, ?, ?, ?, ?)",
+                (job_no, attempt, receipt["executionId"], receipt["suite"], json.dumps(receipt)),
+            )
+
+    def suite_receipts(self, job_no: int, attempt: int, execution_id: str) -> list[dict[str, Any]]:
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT receipt_json FROM suite_receipts WHERE job_no = ? AND attempt = ? AND execution_id = ?",
+                (job_no, attempt, execution_id),
+            )
+            return [json.loads(row["receipt_json"]) for row in rows]
 
     def git_candidate(self, job_no: int) -> str | None:
         with self._read() as db:

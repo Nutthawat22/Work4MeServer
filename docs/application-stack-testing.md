@@ -42,7 +42,7 @@ Use a fixture-specific structured assertion report with a stable test ID and fai
 
 ## First benchmark and profile
 
-Use the original [order retry benchmark](benchmarks/order-retry.md). It exercises a Node/npm HTTP API and PostgreSQL without a browser, external account or public service. Phase 1 is implemented as a standalone Docker harness. The daemon still accepts only the existing Node profile for OpenCode. The following configuration describes the proposed interface.
+Use the original [order retry benchmark](benchmarks/order-retry.md). It exercises a Node/npm HTTP API and PostgreSQL without a browser, external account or public service. Phase 1 is implemented as a standalone Docker harness. Phase 2 shares the offline suite executor and persists staged and final receipts. The daemon still accepts only the existing Node profile for OpenCode. The following configuration describes the proposed interface.
 
 ```json
 {
@@ -61,7 +61,7 @@ The daemon owns the profile and Docker arguments. Start with a built-in manifest
 | Step | Deliverable | Evidence required before moving on |
 | --- | --- | --- |
 | 1. Establish the benchmark (verified) | Check in a minimal npm fixture, locked dependencies, migrations, seed, external verifier and known-good patch. | The untouched baseline fails the duplicate-order assertion while health and existing tests pass. The reference patch passes twice with fresh data. |
-| 2. Extract suite execution | Introduce the profile interface and structured receipts. Route both current execution paths through it. | Existing offline tests and the real Docker repair test still pass. Reject mismatched SHA, profile or suite receipts. |
+| 2. Extract suite execution (implemented for node-npm) | Introduce the profile interface and structured receipts. Route both current execution paths through it. | Existing offline tests and the real Docker repair test still pass. Reject mismatched SHA, profile or suite receipts. |
 | 3. Supervise the stack | Implement the Docker lifecycle, timeouts, ownership journal and restart reconciliation. | Run the reference patch on real Docker. Cancel during startup and during tests, kill the daemon after resource creation, then restart. Verify zero owned leftovers and an unrelated control container remains running. |
 | 4. Connect repair and delivery | Feed structured stack evidence into checks and final verification. Bind delivery to verified receipts. | Script a faulty implementation and one successful repair. Verify exactly one charge, an unchanged reviewed parent, fresh data on every run and matching final SHAs. Break readiness, correct setup and retry with zero extra charges. |
 | 5. Expose and validate | Enable explicit profile selection through ACP and AI-SDLC, update client guidance and add an opt-in Docker test lane. | Submit the benchmark through ACP, reconnect and inspect receipts. Run through AI-SDLC and verify the delivered tree. Separately report a live OpenCode run, including model, elapsed time, repair count and outcome. |

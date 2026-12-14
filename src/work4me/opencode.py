@@ -19,6 +19,7 @@ from .config import Settings, parse_env_file
 from .errors import ConfigError
 from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
 from .model import DOCUMENT_PATHS, checkpoint_index
+from .profiles import SUITES, OfflineNodeExecutor, SuiteExecutor, SuiteRun, require_final_receipts
 from .runner import AttemptContext, AttemptFailure
 from .store import Claim
 
@@ -380,9 +381,9 @@ class OpenCodeExecutor:
         return reviewed
 
     async def _test_loop(
-        self, ctx: AttemptContext, root: Path, reviewed: str, environment: Path | None,
+        self, ctx: AttemptContext, root: Path, reviewed: str, suites: SuiteExecutor,
         checkpoint: Callable[[str, str, str], None],
-    ) -> str:
+    ) -> tuple[str, SuiteRun]:
         claim = ctx.claim
         candidate = ctx.git_candidate() or reviewed
         ctx.progress("test", f"Opening candidate {candidate} for the checks")
@@ -395,9 +396,8 @@ class OpenCodeExecutor:
             self._blob_digest(session.location, f"{claim.base_commit}:{name}")
             for name in ("package.json", "package-lock.json")
         ))
-        image = await self._image_id()
         checks = _Checks(self, ctx, root, session.workspace, session.location, session.worktree,
-                         synced=(base[0], base[1]), environment=environment, image=image)
+                         synced=(base[0], base[1]), suites=suites)
         round_no = ctx.repair_rounds_used()
         label = "on the starting candidate"
         first_suite = None
@@ -408,14 +408,16 @@ class OpenCodeExecutor:
             candidate = await self._save_test_tree(ctx, session, reviewed, candidate, round_no)
             kind = "checks"
             if passed:
-                kind, extra, suite = await self._verify_candidate(ctx, root, session, reviewed, candidate,
-                                                                   environment, image, checkpoint)
+                kind, extra, suite, verified = await self._verify_candidate(
+                    ctx, root, session, reviewed, candidate, suites, checkpoint,
+                )
                 report += extra
             checks_file.write_text(report, encoding="utf-8")
             with history_file.open("a", encoding="utf-8") as stream:
                 stream.write(f"\n## Attempt {claim.attempt}, candidate {candidate}, repairs used {round_no}\n\n{report}")
             if kind is None:
-                return candidate
+                assert verified is not None
+                return candidate, verified
 
             findings = re.split(r"(?m)^## ", report)
             failed_sections = sorted(section for section in findings[1:]
@@ -464,8 +466,8 @@ class OpenCodeExecutor:
 
     async def _verify_candidate(
         self, ctx: AttemptContext, root: Path, session: _Session, reviewed: str, candidate: str,
-        environment: Path | None, image: str, checkpoint: Callable[[str, str, str], None],
-    ) -> tuple[str | None, str, str | None]:
+        suites: SuiteExecutor, checkpoint: Callable[[str, str, str], None],
+    ) -> tuple[str | None, str, str | None, SuiteRun | None]:
         repair = await delivery_git(
             session.location, session.worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv",
             reviewed, "--", ":/", ":(exclude)package-lock.json",
@@ -485,14 +487,16 @@ class OpenCodeExecutor:
                 ),
             )
             if review.splitlines()[-1].strip() != "VERDICT: APPROVED":
-                return "repair_review", "\n## Repair review rejected the candidate\n\n" + _fence(review), None
+                return "repair_review", "\n## Repair review rejected the candidate\n\n" + _fence(review), None, None
         checkpoint("test", "candidate_committed", f"Checks passed on {candidate}")
         reports = []
         previous = None
         for _ in range(2):
             try:
                 with TemporaryDirectory(prefix="final-", dir=root) as final_root:
-                    await self._test(ctx, Path(final_root), candidate, environment, image)
+                    run = SuiteRun("final", candidate)
+                    await self._test(ctx, Path(final_root), run, suites)
+                require_final_receipts(ctx, run, candidate, suites.profile)
             except AttemptFailure as failure:
                 if failure.kind != "test":
                     raise
@@ -504,7 +508,7 @@ class OpenCodeExecutor:
                                + _fence(details["output"]))
                 signature = (suite, code, details["output"])
                 if previous == signature:
-                    return "test", "".join(reports), suite
+                    return "test", "".join(reports), suite, None
                 if previous is not None:
                     raise AttemptFailure("test", "Final failures changed across clean runs", retryable=True,
                                          stage="test", details={"candidate": candidate, "reports": reports}) from None
@@ -512,7 +516,7 @@ class OpenCodeExecutor:
                 ctx.progress("test", f"Confirming the final {suite} failure on {candidate}", suite=suite)
             else:
                 reports.append(f"\nBoth final suites passed on {candidate}.\n")
-                return None, "".join(reports), None
+                return None, "".join(reports), None, run
         raise AssertionError("final test confirmation ended without an outcome")
 
     @staticmethod
@@ -623,9 +627,11 @@ class OpenCodeExecutor:
             return Path(stream.name)
 
     async def _test(
-        self, ctx: AttemptContext, root: Path, candidate: str, environment: Path | None, image: str,
+        self, ctx: AttemptContext, root: Path, run: SuiteRun, suites: SuiteExecutor,
     ) -> None:
         claim = ctx.claim
+        candidate = run.revision
+        image = suites.profile.image
         ctx.progress("test", f"Using Node test image {image}")
         checkout = root / "unit"
         await _checkout(claim, candidate, checkout)
@@ -641,22 +647,18 @@ class OpenCodeExecutor:
         if code:
             raise AttemptFailure("setup", "npm ci failed in the dependency container", retryable=True, stage="test",
                                  details={"command": "npm ci", "exitCode": code, "output": output})
-        for suite in ("unit", "integration"):
+        for suite in SUITES:
             if suite == "integration":
                 checkout = root / suite
                 await _checkout(claim, candidate, checkout)
-            # Tools such as TypeScript and Vite write caches under node_modules.
-            # Give each suite a writable copy so those writes cannot affect the other suite.
-            await asyncio.to_thread(
-                shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
-            )
             ctx.progress("test", f"Running {suite} command on {candidate}", suite=suite)
-            command = claim.inputs[suite]
-            code, output = await self._docker(checkout, image, "none", *command, environment=environment)
+            receipt = await suites.execute(run, suite, checkout, dependencies)
+            code, output = receipt.exit_code, receipt.output
             if code:
                 kind = "setup" if code in _CONTAINER_FAILURES else "test"
                 raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True, stage="test",
-                                     details={"suite": suite, "command": command, "exitCode": code, "output": output})
+                                     details={"suite": suite, "command": list(receipt.command),
+                                              "exitCode": code, "output": output})
             ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
 
     def _review_record(self, claim: Claim) -> tuple[list[str] | None, str | None]:
@@ -715,12 +717,17 @@ class OpenCodeExecutor:
                     result = "bypassed"
                 else:
                     environment = self._test_environment(ref, root) if ref is not None else None
-                    candidate = await self._test_loop(ctx, root, reviewed, environment, checkpoint)
+                    suites = OfflineNodeExecutor(ctx, await self._image_id(), environment, self._docker)
+                    candidate, verified = await self._test_loop(ctx, root, reviewed, suites, checkpoint)
                     checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
                     result = "passed"
                 # 4. Commit the tested change on top of the reviewed one.
                 ctx.progress("deliver", f"Publishing the result on the branch (tests {result})")
                 unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
+                evidence = {}
+                if not self._test_bypass:
+                    require_final_receipts(ctx, verified, candidate, suites.profile)
+                    evidence = {"testExecutionId": verified.execution_id, "profileDigest": suites.profile.digest}
                 tested = await publish_tested(
                     claim, reviewed, candidate,
                     f"Work4Me tests {result} for {claim.job_id}\n\nunit: {unit} ({result})\n"
@@ -728,6 +735,7 @@ class OpenCodeExecutor:
                 )
                 covered, verdict = self._review_record(claim)
                 ctx.complete({
+                    **evidence,
                     "branch": claim.result_branch,
                     "commit": tested,
                     "reviewedCommit": reviewed,
@@ -768,16 +776,15 @@ class _Checks:
     """
 
     def __init__(self, executor: OpenCodeExecutor, ctx: AttemptContext, root: Path, workspace: Path,
-                 location: str, worktree: str, synced: tuple[str | None, str | None], environment: Path | None,
-                 image: str) -> None:
+                 location: str, worktree: str, synced: tuple[str | None, str | None], suites: SuiteExecutor) -> None:
         self._executor = executor
         self._ctx = ctx
         self._root = root
         self._workspace = workspace
         self._location = location
         self._worktree = worktree
-        self._image = image
-        self._environment = environment
+        self._image = suites.profile.image
+        self._suites = suites
         # The package files the lock file is known to match: the submitted ones, then each regenerated pair.
         self._synced = synced
         self._runs = 0
@@ -858,16 +865,14 @@ class _Checks:
                 sections.append(f"## npm ci failed (exit {code})\n\n" + _fence(output))
                 return False, "\n".join(sections), None
         failed_suite = None
-        suites = ("integration", "unit") if first_suite == "integration" else ("unit", "integration")
-        for suite in suites:
+        tree = (await delivery_git(self._location, self._worktree, "write-tree")).strip()
+        run = SuiteRun("staged", tree)
+        for suite in reversed(SUITES) if first_suite == "integration" else SUITES:
             command = claim.inputs[suite]
             checkout = await self._export(f"check-{suite}")
-            await asyncio.to_thread(
-                shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
-            )
             ctx.progress("test", f"Checking {label}: {suite} command {' '.join(command)}", suite=suite)
-            code, output = await executor._docker(checkout, self._image, "none", *command,
-                                                  environment=self._environment)
+            receipt = await self._suites.execute(run, suite, checkout, dependencies)
+            code, output = receipt.exit_code, receipt.output
             await asyncio.to_thread(shutil.rmtree, checkout)
             _check_infrastructure(suite, code, output)
             if code:
