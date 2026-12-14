@@ -1,0 +1,50 @@
+diff --git a/api.test.js b/api.test.js
+index 8d37c8d..a455e84 100644
+--- a/api.test.js
++++ b/api.test.js
+@@ -22,3 +22,11 @@ test('creates a new order', async () => {
+   assert.ok(Number.isInteger(order.id));
+   assert.deepEqual(order, { ...body, id: order.id });
+ });
++
++test('concurrent retries create one order and conflicting SKUs are rejected', async () => {
++  const body = { requestId: randomUUID(), sku: 'BOOK' };
++  const replies = await Promise.all([post(body), post(body)]);
++  assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 201]);
++  assert.deepEqual(await replies[0].json(), await replies[1].json());
++  assert.equal((await post({ ...body, sku: 'PEN' })).status, 409);
++});
+diff --git a/server.js b/server.js
+index 1167882..fb216b7 100644
+--- a/server.js
++++ b/server.js
+@@ -25,9 +25,16 @@ createServer(async (req, res) => {
+     if (!validOrder(body)) return send(400, {});
+     const { requestId, sku } = body;
+     const result = await db.query(
+-      'INSERT INTO orders (request_id, sku) VALUES ($1, $2) RETURNING id',
++      'INSERT INTO orders (request_id, sku) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING RETURNING id',
+       [requestId, sku]
+     );
++    if (!result.rowCount) {
++      // A separate statement sees the committed winner of a concurrent insert.
++      const existing = await db.query('SELECT id, sku FROM orders WHERE request_id = $1', [requestId]);
++      const order = existing.rows[0];
++      if (order.sku !== sku) return send(409, {});
++      return send(200, { id: order.id, requestId, sku });
++    }
+     send(201, { id: result.rows[0].id, requestId, sku });
+   } catch (error) {
+     if (error instanceof SyntaxError) return send(400, {});
+diff --git a/setup.js b/setup.js
+index b0fa965..79c560f 100644
+--- a/setup.js
++++ b/setup.js
+@@ -11,6 +11,7 @@ try {
+         sku text NOT NULL
+       )
+     `);
++    await db.query("CREATE UNIQUE INDEX IF NOT EXISTS orders_request_id ON orders (request_id)");
+   } else if (process.argv[2] === 'seed') {
+     await db.query("INSERT INTO orders (request_id, sku) VALUES ('seed', 'SEED-ITEM')");
+   } else {

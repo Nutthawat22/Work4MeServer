@@ -1,0 +1,16 @@
+{
+  "name": "order-retry",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "migrate": "node setup.js migrate",
+    "seed": "node setup.js seed",
+    "test": "node --test validation.test.js",
+    "test:integration": "node --test api.test.js"
+  },
+  "dependencies": {
+    "pg": "8.16.3"
+  }
+}

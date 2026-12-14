@@ -1,0 +1,69 @@
+# Application-stack integration testing
+
+**Proposed implementation plan.** The existing `node-npm` runner already verifies a candidate in fresh Docker checkouts. Its integration command runs offline in a single container. This proposal adds an opt-in profile that exercises a running application and its dependencies while preserving the current job, review and delivery flow.
+
+## What counts as a pass
+
+The integration client must perform a real operation through the application, then verify the observable result. For the first fixture, create a record through HTTP, read it back through the API and verify that the expected row exists in a new database connection. Seed a known record and assert there is no data from earlier executions. Readiness checks, successful migrations, builds and container exit codes alone cannot establish this result.
+
+The branch may advance from the reviewed commit only when the unit and integration receipts belong to the same candidate SHA and resolved profile, both final suites passed and cleanup was verified. A staged check can request a repair but cannot authorize delivery. Keep the existing five-turn budget across checks, repair reviews, final failures and retries.
+
+## Integration points
+
+| Current boundary | Planned change |
+| --- | --- |
+| `protocol.py` and `service.py` | Reuse the existing `testProfile`, `testEnvRef`, `unit` and `integration` fields. Validate profile selection before model work. Keep the current request fingerprint and duplicate-submit behavior. |
+| `aisdlc.py` | Extend `Checks`, `discover_checks`, submission and result reporting. Preserve automatic script discovery for existing projects. Require explicit commands for a stack. |
+| `opencode.py` | Route staged checks and final verification through the same suite executor. Keep dependency synchronization, review and repair decisions in the job runner. |
+| New `profiles.py` and `stack.py` | Resolve a trusted profile, supervise resources, run probes and commands, and return structured outcomes. Keep Docker operations behind a small interface for deterministic tests. |
+| `store.py`, `server.py` and `runner.py` | Persist execution intent and receipts, reconcile interrupted resources before new work, and propagate cancellation through cleanup. |
+
+## Execution contract
+
+1. Resolve profile settings, local image IDs and synthetic environment values once per attempt. Persist the non-secret profile digest and image IDs. A retry may pick up corrected settings and must run fresh suites when inputs change. Keep the submitted command arrays fixed throughout repairs.
+2. Prepare locked dependencies before starting services. Keep registry access confined to dependency preparation. Unit tests retain their offline execution path. Give each process that can write files its own disposable copy of the staged tree or exact candidate and dependencies.
+3. Persist a unique execution ID before creating resources. Include the daemon state identity, job, attempt and execution ID in ownership labels. Use an internal Docker network per integration execution. Expose services by network aliases only. Allow no host ports, shared data volumes, host networking, Docker socket, provider credentials or caller checkout mounts.
+4. Start dependencies in order, probe readiness with deadlines, migrate and seed once, start the application and probe it from the test network. Run the submitted integration argv from the repository root. Bound each step and the entire run. Publish phase events through existing `follow` calls.
+5. Capture bounded logs before teardown. Redact generated credentials and configured test values before writing events, reports, SQLite details or agent inputs. Include phase, service, command, elapsed time, exit status and evidence in the receipt. Staged runs use a tree identifier. Final runs use the candidate SHA.
+6. Stop clients and application writers before dependencies. Remove owned containers, disposable data and network in reverse order on success, failure, timeout or cancellation. Verify removal before marking the execution clean. On daemon restart, reconcile pending intents against labels, including a crash between Docker creation and ID persistence. Preserve ambiguous resources for inspection and block affected delivery.
+7. Repeat the entire integration lifecycle for every repair, final verification and confirmation run. Never reuse a running service or database across executions. Store both passing final receipts before recording `tests_passed`. Verify receipt identity again before publishing.
+
+## Repair decisions
+
+| Observation | Action |
+| --- | --- |
+| Missing image, missing environment, Docker failure, failed readiness probe or unavailable dependency | Return retryable setup failure with phase and service evidence. Preserve the candidate and budget. |
+| Harness timeout, ambiguous migration failure or inconsistent failures across clean runs | Return a retryable diagnostic for inspection. Do not guess a code fix. |
+| Explicit assertion failure from a healthy stack | Send sanitized evidence to the existing repair loop. Confirm final failures on a fresh stack before dispatch. |
+| Failed repair review or repeated unchanged failure | Apply the existing review and stall rules. Never advance the reviewed branch. |
+| Cancellation or failed cleanup | Stop execution, retain ownership evidence and reconcile before retry. Charge no additional repair. |
+
+Use a fixture-specific structured assertion report with a stable test ID and failure category. Match the suite, test ID, category and exit status across confirmation runs. Keep timestamps, generated IDs and ports out of the comparison. Missing or malformed evidence cannot count as a pass. Test the classifier independently of Docker.
+
+## First benchmark and profile
+
+Use the original [order retry benchmark](benchmarks/order-retry.md). It exercises a Node/npm HTTP API and PostgreSQL without a browser, external account or public service. Phase 1 is implemented as a standalone Docker harness. The daemon still accepts only the existing Node profile for OpenCode. The following configuration describes the proposed interface.
+
+```json
+{
+  "testProfile": "node-postgres",
+  "unit": ["npm", "test"],
+  "integration": ["npm", "run", "test:integration"]
+}
+```
+
+Direct ACP clients submit these fields with the usual pinned job. AI-SDLC reads them from the starting revision's root `work4me.json`. Existing files without a profile keep `node-npm`. Reject unsupported profiles, missing stack commands or disabled testing before implementation starts. Never silently downgrade a stack job to a build or bypass. Allow an optional `testEnvRef` only when the daemon authorizes it for that project. The benchmark needs none.
+
+The daemon owns the profile and Docker arguments. Start with a built-in manifest for Node 22 and PostgreSQL 16, resolved to local image IDs. Use a disposable database with synthetic credentials and a fresh data directory. Wait for a database query, run `npm run migrate` and `npm run seed`, then start `npm start` on `0.0.0.0:3000`. Require HTTP 200 from `http://api:3000/health` with a successful database query. Inject `DATABASE_URL` only into database consumers and `BASE_URL` into the HTTP client. Use a separate read-only database account for the independent benchmark verifier. Keep the expected results and verifier outside agent-editable files. Validate a starting budget of 30 seconds per readiness probe, 60 seconds per setup command, 230 seconds for the integration command and 450 seconds overall, with a separate bounded cleanup window. Reject arbitrary Compose files, build directives, mounts and network settings in project configuration.
+
+## Implementation order and exit criteria
+
+| Step | Deliverable | Evidence required before moving on |
+| --- | --- | --- |
+| 1. Establish the benchmark (verified) | Check in a minimal npm fixture, locked dependencies, migrations, seed, external verifier and known-good patch. | The untouched baseline fails the duplicate-order assertion while health and existing tests pass. The reference patch passes twice with fresh data. |
+| 2. Extract suite execution | Introduce the profile interface and structured receipts. Route both current execution paths through it. | Existing offline tests and the real Docker repair test still pass. Reject mismatched SHA, profile or suite receipts. |
+| 3. Supervise the stack | Implement the Docker lifecycle, timeouts, ownership journal and restart reconciliation. | Run the reference patch on real Docker. Cancel during startup and during tests, kill the daemon after resource creation, then restart. Verify zero owned leftovers and an unrelated control container remains running. |
+| 4. Connect repair and delivery | Feed structured stack evidence into checks and final verification. Bind delivery to verified receipts. | Script a faulty implementation and one successful repair. Verify exactly one charge, an unchanged reviewed parent, fresh data on every run and matching final SHAs. Break readiness, correct setup and retry with zero extra charges. |
+| 5. Expose and validate | Enable explicit profile selection through ACP and AI-SDLC, update client guidance and add an opt-in Docker test lane. | Submit the benchmark through ACP, reconnect and inspect receipts. Run through AI-SDLC and verify the delivered tree. Separately report a live OpenCode run, including model, elapsed time, repair count and outcome. |
+
+Keep the profile opt-in until these checks pass. Disable new stack admissions if rollout fails, while retaining cleanup and recovery for existing executions. Later milestones can add browser clients, separate frontend services and other databases after a real target project establishes their requirements.

@@ -82,6 +82,7 @@ Build `work4me serve`, `work4me acp`, the socket protocol and the SQLite store f
 
 Next, replace the fixture one boundary at a time. Exercise real Git delivery to a clean caller checkout, then OpenCode dispatch and review for independent and overlapping features, then Docker suites and repair accounting. At each boundary, interrupt the runner between an external effect and its database acknowledgement. For the full milestone, drive the job through ACP and assert that the caller's checked-out HEAD, the returned SHA and both passing suite receipt SHAs match. Ship the client-facing `SKILL.md` alongside the executable when these interfaces are implemented.
 
+See the [application-stack testing plan](application-stack-testing.md) for the proposed service lifecycle, recovery checks and first benchmark.
 
 ## Decisions to validate
 

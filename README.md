@@ -234,3 +234,5 @@ For a real Docker repair test, make sure the default Node image is available loc
 ```sh
 WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_opencode_checks.py -k real_docker
 ```
+
+The [order retry benchmark](docs/benchmarks/order-retry.md) exercises a Node API and PostgreSQL independently of the daemon. Run `python3 benchmarks/order-retry/run.py` to verify the original defect and two fresh runs of the reference fix.

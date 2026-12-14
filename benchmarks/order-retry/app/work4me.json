@@ -1,0 +1,5 @@
+{
+  "testProfile": "node-postgres",
+  "unit": ["npm", "test"],
+  "integration": ["npm", "run", "test:integration"]
+}
