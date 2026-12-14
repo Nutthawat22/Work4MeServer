@@ -27,6 +27,10 @@ WORK4ME_RUNNER=opencode
 # OpenCode auth.json here (absolute path).
 # WORK4ME_OPENCODE_AUTH={config_dir}/auth.json
 
+# Docker checks, automatic repair and final suites are enabled by default.
+# WORK4ME_OPENCODE_TESTS=true
+# WORK4ME_NODE_IMAGE=node:22-bookworm-slim
+
 # The daemon's state and socket. Work4Me's AI-SDLC adapter reads this file to
 # find the daemon, so set WORK4ME_SOCKET here rather than in your shell.
 # WORK4ME_STATE_DIR={state_dir}

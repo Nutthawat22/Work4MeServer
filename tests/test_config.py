@@ -124,3 +124,13 @@ def test_invalid_opencode_config(tmp_path, content, message):
 def test_env_file_syntax_errors(line):
     with pytest.raises(ConfigError, match="work4me.env:2"):
         parse_env_file(f"# ok\n{line}\n", "work4me.env")
+
+
+def test_opencode_tests_default_and_override(tmp_path):
+    env = env_for(tmp_path, WORK4ME_RUNNER="opencode")
+    assert load_settings(env).job_settings()["opencodeTests"] is True
+    write_config(tmp_path, "WORK4ME_OPENCODE_TESTS=false\n")
+    assert load_settings(env).opencode_tests is False
+    assert load_settings({**env, "WORK4ME_OPENCODE_TESTS": "true"}).opencode_tests is True
+    with pytest.raises(ConfigError, match="WORK4ME_OPENCODE_TESTS"):
+        load_settings({**env, "WORK4ME_OPENCODE_TESTS": "maybe"})

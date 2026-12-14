@@ -459,6 +459,34 @@ class Store:
             self._running_job(db, job_no, attempt)
             db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (f"git_candidate:{job_no}", commit))
 
+    def save_test_candidate(self, job_no: int, attempt: int, commit: str, *, repaired: bool) -> None:
+        with self._write() as db:
+            self._running_job(db, job_no, attempt)
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"git_candidate:{job_no}", commit))
+            if repaired:
+                db.execute("DELETE FROM meta WHERE key = ?", (f"repair_pending:{job_no}",))
+
+    def dispatch_repair(self, job_no: int, attempt: int, limit: int) -> int | None:
+        """Reserve a repair once. After interruption, redispatch that round on the saved tree."""
+        with self._write() as db:
+            job = self._running_job(db, job_no, attempt)
+            used = job["repair_rounds_used"]
+            key = f"repair_pending:{job_no}"
+            if db.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone():
+                return used
+            if used >= limit:
+                return None
+            round_no = used + 1
+            db.execute("UPDATE jobs SET repair_rounds_used = ? WHERE job_no = ?", (round_no, job_no))
+            db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, str(round_no)))
+            self._append_event(db, job_no, attempt=attempt, kind="progress",
+                               message=f"Reserved code repair turn {round_no} of {limit}")
+            return round_no
+
+    def repair_rounds_used(self, job_no: int) -> int:
+        with self._read() as db:
+            return db.execute("SELECT repair_rounds_used FROM jobs WHERE job_no = ?", (job_no,)).fetchone()[0]
+
     def reviewed_commit(self, job_no: int) -> str | None:
         """The reviewed commit already published on the job's branch, if any."""
         with self._read() as db:

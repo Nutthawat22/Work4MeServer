@@ -79,6 +79,15 @@ class AttemptContext:
     def record_git_candidate(self, commit: str) -> None:
         self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, commit)
 
+    def save_test_candidate(self, commit: str, *, repaired: bool = False) -> None:
+        self._store.save_test_candidate(self.claim.job_no, self.claim.attempt, commit, repaired=repaired)
+
+    def dispatch_repair(self, limit: int) -> int | None:
+        return self._store.dispatch_repair(self.claim.job_no, self.claim.attempt, limit)
+
+    def repair_rounds_used(self) -> int:
+        return self._store.repair_rounds_used(self.claim.job_no)
+
     def reviewed_commit(self) -> str | None:
         return self._store.reviewed_commit(self.claim.job_no)
 

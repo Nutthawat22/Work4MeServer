@@ -69,6 +69,22 @@ def events(store: Store, job_no: int) -> list[dict]:
     return store.read_follow(job_no, 0, 1000)[0]
 
 
+def test_interrupted_repair_reuses_its_persisted_reservation(store):
+    create(store, "initial")
+    assert store.claim_next(SETTINGS).attempt == 1
+    store.save_test_candidate(1, 1, SHA, repaired=False)
+    assert store.dispatch_repair(1, 1, 1) == 1
+    assert store.reconcile_interrupted() == ["j1"]
+    retry = parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": "resume"})
+    store.accept_retry(retry, retry_fingerprint(retry))
+    assert store.claim_next(SETTINGS).attempt == 2
+    assert store.git_candidate(1) == SHA
+    assert store.dispatch_repair(1, 2, 1) == 1
+    store.save_test_candidate(1, 2, SHA, repaired=True)
+    assert store.dispatch_repair(1, 2, 1) is None
+    assert store.snapshot(1)["repairRoundsUsed"] == 1
+
+
 def test_create_job_is_atomic_and_idempotent(store):
     ack = create(store, "r1", planMd="# Plan ไทย")
     assert ack == {"type": "ack", "op": "submit", "requestId": "r1", "jobId": "j1", "attempt": 1, "state": "queued", "cursor": 1}

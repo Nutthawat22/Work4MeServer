@@ -109,7 +109,7 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             return 0, b"", b""
         if argv[-1] == "build" and calls.count("build") == 0:
             calls.append("build")
-            return 1, b"", b""
+            return 125, b"", b"Docker temporarily unavailable"
         calls.append(argv[-1])
         return 0, b"", b""
 
@@ -127,22 +127,22 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             failed = store.snapshot(1)
             assert failed["state"] == "failed"
             assert failed["checkpoint"] == "candidate_committed"
-            assert failed["error"]["kind"] == "test"
+            assert failed["error"]["kind"] == "setup"
+            assert failed["repairRoundsUsed"] == 0
             candidate = store.git_candidate(1)
-            # The reviewed change is on the branch even though the tests failed.
-            assert failed["reviewedCommit"] == candidate
-            assert git("rev-parse", "work4me/j1", cwd=repo.path) == candidate
+            reviewed = failed["reviewedCommit"]
+            assert candidate != reviewed
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == reviewed
 
             store.accept_retry(parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": "repair"}), "retry")
             await runner._run_attempt(store.claim_next(metadata))
             final = store.snapshot(1)
             assert final["state"] == "complete", final
             tested = final["result"]["commit"]
-            assert final["result"]["reviewedCommit"] == candidate
-            assert final["result"]["testedCommit"] == tested != candidate
-            assert git("rev-parse", f"{tested}^", cwd=repo.path) == candidate
-            assert git("rev-parse", f"{tested}^{{tree}}", cwd=repo.path) == git("rev-parse", f"{candidate}^{{tree}}", cwd=repo.path)
-            assert "Work4Me tests passed for j1" in git("log", "-1", "--format=%B", tested, cwd=repo.path)
+            assert final["result"]["reviewedCommit"] == reviewed
+            assert final["result"]["testedCommit"] == tested == candidate
+            assert git("rev-parse", f"{tested}^", cwd=repo.path) == reviewed
+            assert final["repairRoundsUsed"] == 0
             assert final["result"]["fixture"] is False
             assert final["result"]["acCoverage"] == ["AC-1", "AC-2", "AC-3"]
             assert "COVERED:" in argv_prompts[-1] and "not implemented" in argv_prompts[-1]
@@ -155,8 +155,8 @@ def test_retry_tests_same_reviewed_commit_before_publishing(repo, workdir, monke
             assert calls.count("agent") == 6
             assert seen_note == [True]
             assert calls.count("lint") == calls.count("build") == 2
-            # Checks run once, only after the review approved every criterion; the retry reuses their result.
-            assert calls.count("check-lint") == calls.count("check-build") == 1
+            # The retry checks the same candidate again in the current environment.
+            assert calls.count("check-lint") == calls.count("check-build") == 2
             assert calls.index("check-lint") > len(calls) - 1 - calls[::-1].index("agent")
             assert "runs `npm run lint` and `npm run build` itself" in argv_prompts[-1]
         finally:

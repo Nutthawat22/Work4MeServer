@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from conftest import git, submit_request
 from work4me.config import load_settings
@@ -140,7 +144,8 @@ def test_review_approves_every_ac_then_commits_then_checks_and_fixes(repo, workd
             assert git("show", f"{tested}:package-lock.json", cwd=repo.path) == '{"regenerated": "vitest"}'
             assert git("show", f"{tested}:feature.ts", cwd=repo.path) == "export const x: number = 1"
             assert "1 check-fix turn(s)" in git("log", "-1", "--format=%B", tested, cwd=repo.path)
-            assert calls.count("review") == 1 and calls.count("implement") == 2
+            assert calls.count("review") == 2 and calls.count("implement") == 2
+            assert final["repairRoundsUsed"] == 1
             assert calls.count("lock") == 1
             # The checks install once and reuse it after the fix; the final tests install again.
             assert calls.count("ci") == 2
@@ -153,7 +158,7 @@ def test_review_approves_every_ac_then_commits_then_checks_and_fixes(repo, workd
             assert "package-lock.json: regenerated from package.json" in checks_seen[0]
             messages = job.messages()
             assert any("review round 1 of 3" in m for m in messages)
-            assert any("Check-fix turn 1 of 3" in m for m in messages)
+            assert any(f"Check-fix turn 1 of {CHECK_FIX_ROUNDS}" in m for m in messages)
             assert any(m.startswith("Published the reviewed change to work4me/j1") for m in messages)
             assert job.store.snapshot(1)["reviewedCommit"] == reviewed
         finally:
@@ -162,10 +167,10 @@ def test_review_approves_every_ac_then_commits_then_checks_and_fixes(repo, workd
     asyncio.run(run())
 
 
-def test_failing_checks_keep_the_reviewed_change_and_a_retry_starts_from_it(repo, workdir, monkeypatch):
+def test_repair_budget_and_candidate_survive_a_setup_failure(repo, workdir, monkeypatch):
     request, settings = _setup(repo, workdir, monkeypatch)
     calls = []
-    build_passes = []
+    build_turns = []
 
     async def execution(*argv, timeout):
         if argv[0] == "bwrap":
@@ -181,7 +186,11 @@ def test_failing_checks_keep_the_reviewed_change_and_a_retry_starts_from_it(repo
         if "ci" in argv:
             (where / "node_modules").mkdir()
             return 0, b"", b""
-        if argv[-1] == "build" and not build_passes:
+        if argv[-1] == "build":
+            turn = (where / "feature.ts").read_text().strip()
+            build_turns.append(turn)
+            if turn == "turn 2" and build_turns.count(turn) == 1:
+                return 125, b"", b"Docker temporarily unavailable"
             return 2, b"", b"error TS2322\n"
         return 0, b"", b""
 
@@ -191,27 +200,157 @@ def test_failing_checks_keep_the_reviewed_change_and_a_retry_starts_from_it(repo
         job = Job(repo, workdir, request, settings)
         try:
             failed = await job.attempt()
-            assert failed["state"] == "failed" and failed["error"]["kind"] == "checks"
-            assert "The reviewed change is on work4me/j1" in failed["error"]["message"]
+            assert failed["state"] == "failed" and failed["error"]["kind"] == "setup"
+            assert failed["repairRoundsUsed"] == 1 and failed["retryable"]
             reviewed = failed["reviewedCommit"]
             assert git("rev-parse", "work4me/j1", cwd=repo.path) == reviewed
             assert git("show", f"{reviewed}:feature.ts", cwd=repo.path) == "turn 1"
-            assert calls.count("review") == 1
-            assert calls.count("implement") == 1 + CHECK_FIX_ROUNDS
             assert "error TS2322" in (workdir / "j1-attempt-1-checks.md").read_text()
 
-            # A retry starts testing from the reviewed commit: no new implementation or review.
-            build_passes.append(True)
-            before = len(calls)
+            job.store.close()
+            job.store = Store(workdir / "opencode.db")
+            job.runner = JobRunner(job.store, OpenCodeExecutor(settings), job.metadata)
             job.retry("retry-1")
+            exhausted = await job.attempt()
+            assert exhausted["state"] == "failed" and exhausted["error"]["kind"] == "checks", exhausted
+            assert not exhausted["retryable"] and exhausted["repairRoundsUsed"] == CHECK_FIX_ROUNDS
+            assert build_turns[:3] == ["turn 1", "turn 2", "turn 2"]
+            assert calls.count("review") == 1
+            assert calls.count("implement") == 1 + CHECK_FIX_ROUNDS
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == reviewed
+            assert git("show", f"{exhausted['error']['details']['candidate']}:feature.ts",
+                       cwd=repo.path) == f"turn {1 + CHECK_FIX_ROUNDS}"
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_correcting_a_test_env_value_retries_without_a_repair(repo, workdir, monkeypatch):
+    _, settings = _setup(repo, workdir, monkeypatch)
+    settings.config_path.parent.mkdir(parents=True)
+    settings.config_path.write_text("WORK4ME_OPENCODE_TESTS=true\n")
+    settings = load_settings({
+        "WORK4ME_RUNNER": "opencode",
+        "WORK4ME_STATE_DIR": str(workdir),
+        "WORK4ME_CODING_MODEL": "openai/test-model",
+    }, settings.config_path)
+    request = parse_request(submit_request(repo, "env-1", testProfile="node-npm", testEnvRef="billing",
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
+                                           specMd="# Specification\n- AC-1 Export\n"))
+    env_dir = settings.config_path.parent / "test-env"
+    env_dir.mkdir()
+    source = env_dir / "billing.env"
+    source.write_text("BILLING_MODE=\n")
+    agents = []
+    commands = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            assert "BILLING_MODE" not in " ".join(argv)
+            edit, workspace, _ = _agent(argv)
+            agents.append("implement" if edit else "review")
+            if edit:
+                (workspace / "feature.ts").write_text("export const x = 1\n")
+                return _text("Done")
+            return _text(APPROVED)
+        commands.append(argv[-1])
+        if argv[1] == "image" or "ci" in argv:
+            assert "--env-file" not in argv
+            return 0, b"sha256:image", b""
+        environment = Path(argv[argv.index("--env-file") + 1])
+        assert environment.read_text() == "BILLING_MODE=sandbox\n"
+        assert environment.stat().st_mode & 0o777 == 0o600
+        assert not environment.is_relative_to(_mount(argv))
+        assert not (_mount(argv) / environment.name).exists()
+        return 0, b"", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["state"] == "failed" and failed["retryable"] is True
+            assert failed["stage"] == "test"
+            assert failed["error"]["kind"] == "setup"
+            assert failed["error"]["details"] == {"testEnvRef": "billing", "missingVariables": ["BILLING_MODE"]}
+            assert failed["repairRoundsUsed"] == 0
+            reviewed = failed["reviewedCommit"]
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == reviewed
+            assert commands == []
+
+            source.write_text("BILLING_MODE=sandbox\n")
+            job.retry("retry-env")
             final = await job.attempt()
             assert final["state"] == "complete", final
-            assert calls[before:] == []
-            tested = final["result"]["commit"]
+            assert final["result"]["unit"] == final["result"]["integration"] == "passed"
             assert final["result"]["reviewedCommit"] == reviewed
-            assert git("rev-parse", f"{tested}^", cwd=repo.path) == reviewed
-            assert git("rev-parse", f"{tested}^{{tree}}", cwd=repo.path) == git("rev-parse", f"{reviewed}^{{tree}}", cwd=repo.path)
-            assert git("rev-parse", "work4me/j1", cwd=repo.path) == tested
+            assert final["result"]["reviewFile"] == str(workdir / "j1-attempt-1-review.md")
+            assert final["repairRoundsUsed"] == 0
+            assert agents == ["implement", "review"]
+            assert commands.count("lint") == commands.count("build") == 2
+            assert git("rev-parse", f"{final['result']['commit']}^", cwd=repo.path) == reviewed
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stalls", [False, True])
+def test_final_failure_feeds_repair_and_tests_exact_delivery(repo, workdir, monkeypatch, stalls):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    edits = []
+    calls = []
+    final_shas = []
+    repair_reviews = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            edit, workspace, inputs = _agent(argv)
+            if not edit:
+                if "/input/repair.diff" in argv[-1]:
+                    repair_reviews.append((inputs / "repair.diff").read_text())
+                return _text(APPROVED)
+            if edits:
+                assert "Final integration" in (inputs / "checks.md").read_text()
+                assert "integration assertion failed" in (inputs / "check-history.md").read_text()
+                if len(edits) > 1:
+                    assert "Changes from repair turn 1" in (inputs / "check-history.md").read_text()
+            edits.append(True)
+            if len(edits) == 1:
+                (workspace / "feature.ts").write_text("draft\n")
+            elif not stalls:
+                (workspace / "feature.ts").write_text("fixed\n")
+            return _text("Done")
+        if argv[1] == "image" or "ci" in argv:
+            return 0, b"sha256:image", b""
+        where = _mount(argv)
+        if where.name.startswith("check-"):
+            calls.append(argv[-1])
+        else:
+            final_shas.append(git("rev-parse", "HEAD", cwd=where))
+            if argv[-1] == "build" and (where / "feature.ts").read_text() == "draft\n":
+                return 1, b"integration assertion failed", b""
+        return 0, b"", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            result = await job.attempt()
+            assert calls[:4] == ["lint", "build", "build", "lint"]
+            assert len(set(final_shas[:4])) == 1
+            if stalls:
+                assert result["state"] == "failed" and "stalled" in result["error"]["message"], result
+                assert result["repairRoundsUsed"] == 2
+                assert result["reviewedCommit"] == git("rev-parse", "work4me/j1", cwd=repo.path)
+            else:
+                assert result["state"] == "complete", result
+                assert result["repairRoundsUsed"] == 1
+                assert len(repair_reviews) == 1 and "+fixed" in repair_reviews[0]
+                assert final_shas[-2:] == [result["result"]["commit"]] * 2
         finally:
             job.store.close()
 
@@ -259,9 +398,9 @@ def test_lock_regeneration_falls_back_to_legacy_peer_deps(repo, workdir, monkeyp
     asyncio.run(run())
 
 
-def test_temporary_bypass_goes_from_ac_review_to_success_without_testing(repo, workdir, monkeypatch):
+def test_explicit_bypass_goes_from_ac_review_to_success_without_testing(repo, workdir, monkeypatch):
     request, settings = _setup(repo, workdir, monkeypatch)
-    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+    settings = replace(settings, opencode_tests=False)
     calls = []
 
     async def execution(*argv, timeout):
@@ -294,7 +433,7 @@ def test_temporary_bypass_goes_from_ac_review_to_success_without_testing(repo, w
 
 def test_ac_check_passes_when_every_ac_is_covered_even_if_the_reviewer_rejects(repo, workdir, monkeypatch):
     request, settings = _setup(repo, workdir, monkeypatch)
-    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+    settings = replace(settings, opencode_tests=False)
     calls = []
 
     async def execution(*argv, timeout):
@@ -332,7 +471,7 @@ def test_a_spec_without_ac_ids_still_needs_the_reviewers_approval(repo, workdir,
     request = parse_request(submit_request(repo, "no-acs", testProfile="node-npm", testEnvRef=None,
                                            unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
                                            specMd="# Specification\nExport invoices as CSV.\n"))
-    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
+    settings = replace(settings, opencode_tests=False)
     reviews = []
 
     async def execution(*argv, timeout):
@@ -363,7 +502,6 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
     request = parse_request(submit_request(repo, "missing-acs", testProfile="node-npm", testEnvRef=None,
                                            unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
                                            specMd="# Specification\n- AC-1 Export\n- AC-2 Retry\n- AC-3 Undo\n"))
-    monkeypatch.setattr("work4me.opencode.TEST_BYPASS", True)
 
     async def execution(*argv, timeout):
         edit, workspace, _ = _agent(argv)
@@ -394,6 +532,150 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
             assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2, AC-3; reviewer verdict rejected"
                     in messages)
             assert messages[-1].startswith("Failed (review, retryable): AC check failed after 3 review rounds")
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.getenv("WORK4ME_DOCKER_TEST") != "1", reason="requires Docker and node:22-bookworm-slim")
+def test_real_docker_repair_and_delivery(repo, workdir, monkeypatch):
+    _, settings = _setup(repo, workdir, monkeypatch)
+    request = parse_request(submit_request(
+        repo, "docker-repair", testProfile="node-npm", testEnvRef=None,
+        unit=["npm", "test"], integration=["npm", "run", "integration"],
+        specMd="# Specification\n- AC-1 Return 42\n",
+    ))
+    reviews = []
+
+    async def agent(self, profile, workspace, inputs, *, edit, prompt):
+        if not edit:
+            reviews.append(prompt)
+            return APPROVED
+        source = workspace / "answer.js"
+        if not source.exists():
+            (workspace / "package.json").write_text(json.dumps({"name": "app", "scripts": {
+                "test": "node -e \"require('assert').strictEqual(require('./answer'), 42)\"",
+                "integration": "node -e \"require('assert').strictEqual(require('./answer') + 1, 43)\"",
+            }}))
+            source.write_text("module.exports = 41\n")
+        else:
+            assert "AssertionError" in (inputs / "checks.md").read_text()
+            source.write_text("module.exports = 42\n")
+        return "Done"
+
+    monkeypatch.setattr(OpenCodeExecutor, "_agent", agent)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            result = final["result"]
+            assert result["unit"] == result["integration"] == "passed"
+            assert final["repairRoundsUsed"] == 1 and len(reviews) == 2
+            head = git("rev-parse", "work4me/j1", cwd=repo.path)
+            assert head == result["commit"] == result["testedCommit"]
+            assert git("show", f"{head}:answer.js", cwd=repo.path) == "module.exports = 42"
+            assert git("show", f"{head}^:answer.js", cwd=repo.path) == "module.exports = 41"
+            for suite in ("unit", "integration"):
+                assert f"{suite} command passed on {head}" in job.messages()
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_stale_base_lock_and_peer_resolution_do_not_consume_repairs(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    installs = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            edit, workspace, _ = _agent(argv)
+            if edit:
+                (workspace / "feature.ts").write_text("export const x = 1\n")
+            return _text(APPROVED)
+        if argv[1] == "image":
+            return 0, b"sha256:image", b""
+        where = _mount(argv)
+        if "--package-lock-only" in argv:
+            (where / "package-lock.json").write_text('{"synced": true}\n')
+        if "ci" in argv:
+            installs.append("--legacy-peer-deps" in argv)
+            if (where / "package-lock.json").read_text() == LOCK:
+                return 1, b"", b"npm error package.json and package-lock.json must be in sync"
+            if not installs[-1]:
+                return 1, b"", b"npm error code ERESOLVE"
+        return 0, b"", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert final["repairRoundsUsed"] == 0
+            assert installs == [False, False, True, False, True]
+            assert git("show", "work4me/j1:package-lock.json", cwd=repo.path) == '{"synced": true}'
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario", ["rejected", "inconsistent"])
+def test_unverified_repairs_never_advance_reviewed_branch(repo, workdir, monkeypatch, scenario):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    failures = []
+    reviews = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            edit, workspace, inputs = _agent(argv)
+            if not edit:
+                if "/input/repair.diff" in argv[-1]:
+                    reviews.append((inputs / "repair.diff").read_text())
+                    return _text("Regression in AC-1\nVERDICT: REJECTED")
+                return _text(APPROVED)
+            source = workspace / "feature.ts"
+            if source.exists():
+                if reviews:
+                    assert "Regression in AC-1" in (inputs / "checks.md").read_text()
+                (workspace / ".e2e/implement/spec.md").unlink()
+                source.write_text("fixed\n")
+            else:
+                source.write_text("draft\n")
+            return _text("Done")
+        if argv[1] == "image" or "ci" in argv:
+            return 0, b"sha256:image", b""
+        where = _mount(argv)
+        assert (where / ".e2e/implement/spec.md").is_file()
+        if scenario == "inconsistent" and where.name == "unit":
+            failures.append(True)
+            return 1, f"assertion {len(failures)} failed".encode(), b""
+        if scenario == "rejected":
+            assert where.name.startswith("check-")
+            if (where / "feature.ts").read_text() == "draft\n":
+                return 1, b"needs repair", b""
+        return 0, b"", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "failed", final
+            assert git("rev-parse", "work4me/j1", cwd=repo.path) == final["reviewedCommit"]
+            if scenario == "rejected":
+                assert reviews and final["error"]["kind"] == "repair_review", final
+                assert not final["retryable"] and "stalled" in final["error"]["message"]
+            else:
+                assert len(failures) == 2 and final["retryable"], final
+                assert final["repairRoundsUsed"] == 0
+                assert "changed across clean runs" in final["error"]["message"]
         finally:
             job.store.close()
 

@@ -9,12 +9,14 @@ import os
 import re
 import shutil
 import signal
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
-from .config import Settings
+from .config import Settings, parse_env_file
+from .errors import ConfigError
 from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
 from .model import DOCUMENT_PATHS, checkpoint_index
 from .runner import AttemptContext, AttemptFailure
@@ -22,17 +24,15 @@ from .store import Claim
 
 _PROFILE_CONFIG = Path("config/opencode/work4me.json")
 
-#: Review rounds per attempt. Each reviews a change that passed Work4Me's checks.
+#: Acceptance review rounds per implementation attempt.
 REVIEW_ROUNDS = 3
-#: Implementation turns per attempt that only fix failed checks. They use no review round.
-CHECK_FIX_ROUNDS = 3
-#: TEMPORARY: skip the checks and final tests and treat them as passed, so a job goes
-#: implement -> AC review -> reviewed commit -> success. Set to False to test again.
-TEST_BYPASS = True
+#: Code repair turns shared across all attempts of a job.
+CHECK_FIX_ROUNDS = 5
 #: The longest one OpenCode session (an implementation turn or a review) may run.
 AGENT_TIMEOUT_S = 60 * 60
 #: How much of a failed command's output goes back to the implementer.
 OUTPUT_LIMIT = 6000
+_CONTAINER_FAILURES = (124, 125, 126, 127, 137)
 
 
 class ProcessTimeout(Exception):
@@ -168,6 +168,8 @@ class OpenCodeExecutor:
         self._review_model = settings.orchestrator_model or settings.coding_model
         self._image = settings.node_image
         self._state_dir = settings.state_dir
+        self._test_env_dir = settings.config_path.parent / "test-env"
+        self._test_bypass = not settings.opencode_tests
         self._config = settings.opencode_config
         self._auth = settings.opencode_auth
         if self._config is None and self._auth is None:
@@ -377,70 +379,157 @@ class OpenCodeExecutor:
         ctx.record_reviewed_commit(reviewed)
         return reviewed
 
-    async def _check_loop(self, ctx: AttemptContext, root: Path, reviewed: str) -> str:
-        """Run Work4Me's checks on the reviewed commit, with check-fix turns, until they pass.
-
-        Returns the commit to test: the reviewed commit itself, or a commit on top of it
-        with the regenerated lock file and the fixes. That commit is not on the branch yet.
-        """
+    async def _test_loop(
+        self, ctx: AttemptContext, root: Path, reviewed: str, environment: Path | None,
+        checkpoint: Callable[[str, str, str], None],
+    ) -> str:
         claim = ctx.claim
-        ctx.progress("test", f"Opening a checkout of the reviewed commit {reviewed} for the checks")
-        session = await self._session(ctx, root, reviewed, "testing")
-        review = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
-        if review.is_file() and not (session.inputs / "review.md").exists():
-            shutil.copyfile(review, session.inputs / "review.md")
+        candidate = ctx.git_candidate() or reviewed
+        ctx.progress("test", f"Opening candidate {candidate} for the checks")
+        session = await self._session(ctx, root, candidate, "testing")
+        review = await delivery_git(session.location, "show", f"{reviewed}:{DOCUMENT_PATHS[1]}")
+        (session.inputs / "review.md").write_text(review, encoding="utf-8")
         checks_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-checks.md"
+        history_file = self._state_dir / f"{claim.job_id}-check-history.md"
         base = await asyncio.gather(*(
             self._blob_digest(session.location, f"{claim.base_commit}:{name}")
             for name in ("package.json", "package-lock.json")
         ))
+        image = await self._image_id()
         checks = _Checks(self, ctx, root, session.workspace, session.location, session.worktree,
-                         synced=(base[0], base[1]))
-        fixes = 0
-        label = "on the reviewed commit"
+                         synced=(base[0], base[1]), environment=environment, image=image)
+        round_no = ctx.repair_rounds_used()
+        label = "on the starting candidate"
+        first_suite = None
+        previous_failure = None
+        unchanged = 0
         while True:
-            passed, report = await checks.run(label)
-            checks_file.write_text(report, encoding="utf-8")
+            passed, report, suite = await checks.run(label, first_suite)
+            candidate = await self._save_test_tree(ctx, session, reviewed, candidate, round_no)
+            kind = "checks"
             if passed:
-                break
-            if fixes >= CHECK_FIX_ROUNDS:
+                kind, extra, suite = await self._verify_candidate(ctx, root, session, reviewed, candidate,
+                                                                   environment, image, checkpoint)
+                report += extra
+            checks_file.write_text(report, encoding="utf-8")
+            with history_file.open("a", encoding="utf-8") as stream:
+                stream.write(f"\n## Attempt {claim.attempt}, candidate {candidate}, repairs used {round_no}\n\n{report}")
+            if kind is None:
+                return candidate
+
+            findings = re.split(r"(?m)^## ", report)
+            failed_sections = sorted(section for section in findings[1:]
+                                     if re.search(r"\b(failed|rejected|required)\b", section.partition("\n")[0]))
+            failure = (kind, candidate, failed_sections)
+            unchanged = unchanged + 1 if failure == previous_failure else 0
+            reserved = None if unchanged >= 2 else ctx.dispatch_repair(CHECK_FIX_ROUNDS)
+            if reserved is None:
+                reason = ("Repair stalled after two turns with the same candidate and failure" if unchanged >= 2
+                          else f"Testing still failed after {CHECK_FIX_ROUNDS} code repair turns")
                 raise AttemptFailure(
-                    "checks",
-                    f"Work4Me's checks still failed after {CHECK_FIX_ROUNDS} check-fix turns. The reviewed change is "
-                    f"on {claim.result_branch}. See {checks_file.name}",
-                    retryable=True, stage="test",
+                    kind, f"{reason}. The reviewed change is on {claim.result_branch}. See {checks_file.name}",
+                    retryable=False, stage="test",
+                    details={"candidate": candidate, "suite": suite, "checksFile": str(checks_file),
+                             "historyFile": str(history_file)},
                 )
-            fixes += 1
+            round_no = reserved
+            previous_failure = failure
             (session.inputs / "checks.md").write_text(report, encoding="utf-8")
-            ctx.progress("test", f"Check-fix turn {fixes} of {CHECK_FIX_ROUNDS} with {self._coding_model}")
+            with history_file.open("rb") as stream:
+                stream.seek(max(0, history_file.stat().st_size - 4 * OUTPUT_LIMIT))
+                (session.inputs / "check-history.md").write_bytes(stream.read())
+            repair_diff = await delivery_git(session.location, "diff", "--no-ext-diff", "--no-textconv",
+                                             reviewed, candidate)
+            (session.inputs / "repair.diff").write_text(repair_diff, encoding="utf-8", errors="surrogateescape")
+            ctx.progress("test", f"Check-fix turn {round_no} of {CHECK_FIX_ROUNDS} with {self._coding_model}")
             await self._agent(
                 session.profile, session.workspace, session.inputs, edit=True,
                 prompt=self._implement_prompt(
-                    "The review already approved this change. Work4Me's checks then failed: read /input/checks.md "
-                    "and fix every failure it shows, without weakening or deleting checks. Keep every acceptance "
-                    "criterion in /input/spec.md implemented. "
+                    "The review already approved the original implementation. Read /input/checks.md, "
+                    "/input/check-history.md and /input/repair.diff. Fix the evidenced failure, preserve every "
+                    "acceptance criterion, and do not weaken or delete checks. "
                 ),
             )
             await delivery_git(session.location, session.worktree, "add", "-A", "--", ":/")
-            label = f"after check-fix turn {fixes}"
-        tree = (await delivery_git(session.location, session.worktree, "write-tree")).strip()
-        if tree == (await delivery_git(session.location, "rev-parse", f"{reviewed}^{{tree}}")).strip():
-            return reviewed
-        unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
-        message = (f"Work4Me tested change for {claim.job_id}\n\nChanges after review: the regenerated "
-                   f"package-lock.json and {fixes} check-fix turn(s).\nunit: {unit} (passed)\n"
-                   f"integration: {integration} (passed)\n")
-        candidate = (await delivery_git(session.location, "commit-tree", tree, "-p", reviewed,
-                                        data=message.encode("utf-8"))).strip()
-        await delivery_git(f"--git-dir={claim.repository}", "fetch", "--quiet", "--no-tags",
-                           "--no-write-fetch-head", session.local.repository, candidate)
-        return candidate
+            # The submitted documents and original review belong to the service.
+            await delivery_git(session.location, session.worktree, "restore", f"--source={reviewed}",
+                               "--staged", "--worktree", "--", *DOCUMENT_PATHS)
+            before = candidate
+            candidate = await self._save_test_tree(ctx, session, reviewed, candidate, round_no, repaired=True)
+            delta = await delivery_git(session.location, "diff", "--no-ext-diff", "--no-textconv", before, candidate)
+            with history_file.open("a", encoding="utf-8", errors="replace") as stream:
+                stream.write(f"\n### Changes from repair turn {round_no}\n\n" + _fence(delta[-OUTPUT_LIMIT:]))
+            first_suite = suite
+            label = f"after check-fix turn {round_no}"
+
+    async def _verify_candidate(
+        self, ctx: AttemptContext, root: Path, session: _Session, reviewed: str, candidate: str,
+        environment: Path | None, image: str, checkpoint: Callable[[str, str, str], None],
+    ) -> tuple[str | None, str, str | None]:
+        repair = await delivery_git(
+            session.location, session.worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv",
+            reviewed, "--", ":/", ":(exclude)package-lock.json",
+        )
+        if repair:
+            full = await self._staged_diff(session.location, session.worktree, ctx.claim.base_commit)
+            (session.inputs / "changes.diff").write_text(full, encoding="utf-8", errors="surrogateescape")
+            (session.inputs / "repair.diff").write_text(repair, encoding="utf-8", errors="surrogateescape")
+            ctx.progress("test", f"Reviewing repairs on {candidate}")
+            review = await self._agent(
+                session.profile, session.workspace, session.inputs, edit=False,
+                prompt=(
+                    "Review /input/repair.diff for regressions against /input/plan.md and /input/spec.md. "
+                    "Use /input/changes.diff for the full diff and /input/review.md for the original review. "
+                    "Check that every acceptance criterion is still covered and that no test was weakened or "
+                    "disabled. Report concrete problems and end with exactly VERDICT: APPROVED or VERDICT: REJECTED."
+                ),
+            )
+            if review.splitlines()[-1].strip() != "VERDICT: APPROVED":
+                return "repair_review", "\n## Repair review rejected the candidate\n\n" + _fence(review), None
+        checkpoint("test", "candidate_committed", f"Checks passed on {candidate}")
+        reports = []
+        previous = None
+        for _ in range(2):
+            try:
+                with TemporaryDirectory(prefix="final-", dir=root) as final_root:
+                    await self._test(ctx, Path(final_root), candidate, environment, image)
+            except AttemptFailure as failure:
+                if failure.kind != "test":
+                    raise
+                details = failure.details or {}
+                suite = details["suite"]
+                command = " ".join(details["command"])
+                code = details["exitCode"]
+                reports.append(f"\n## Final {suite}: `{command}` failed (exit {code})\n\n"
+                               + _fence(details["output"]))
+                signature = (suite, code, details["output"])
+                if previous == signature:
+                    return "test", "".join(reports), suite
+                if previous is not None:
+                    raise AttemptFailure("test", "Final failures changed across clean runs", retryable=True,
+                                         stage="test", details={"candidate": candidate, "reports": reports}) from None
+                previous = signature
+                ctx.progress("test", f"Confirming the final {suite} failure on {candidate}", suite=suite)
+            else:
+                reports.append(f"\nBoth final suites passed on {candidate}.\n")
+                return None, "".join(reports), None
+        raise AssertionError("final test confirmation ended without an outcome")
 
     @staticmethod
-    async def _test_placeholder(ctx: AttemptContext, commit: str) -> bool:
-        """TEMPORARY stand-in for the checks and final tests while TEST_BYPASS is set. Always passes."""
-        ctx.progress("test", f"Testing bypassed (placeholder): treating {commit} as passed")
-        return True
+    async def _save_test_tree(
+        ctx: AttemptContext, session: _Session, reviewed: str, candidate: str, round_no: int, *, repaired: bool = False,
+    ) -> str:
+        tree = (await delivery_git(session.location, session.worktree, "write-tree")).strip()
+        current_tree = (await delivery_git(session.location, "rev-parse", f"{candidate}^{{tree}}")).strip()
+        if candidate == reviewed or tree != current_tree:
+            message = f"Work4Me test candidate for {ctx.job_id}\n\nPrepared after {round_no} check-fix turn(s).\n"
+            candidate = (await delivery_git(session.location, "commit-tree", tree, "-p", reviewed,
+                                            data=message.encode("utf-8"))).strip()
+            ref = f"refs/work4me/candidates/{reviewed}/{candidate}"
+            await delivery_git(f"--git-dir={ctx.claim.repository}", "fetch", "--quiet", "--no-tags",
+                               "--no-write-fetch-head", session.local.repository, f"{candidate}:{ref}")
+        ctx.save_test_candidate(candidate, repaired=repaired)
+        return candidate
 
     @staticmethod
     async def _blob_digest(location: str, spec: str) -> str | None:
@@ -451,15 +540,18 @@ class OpenCodeExecutor:
         return hashlib.sha256(os.fsencode(content)).hexdigest()
 
     @staticmethod
-    async def _staged_diff(location: str, worktree: str) -> str:
+    async def _staged_diff(location: str, worktree: str, base: str | None = None) -> str:
         return await delivery_git(
             location, worktree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
+            *([base] if base is not None else []),
             "--", ":/", *(f":(exclude){path}" for path in DOCUMENT_PATHS),
         )
 
     # -- containers --------------------------------------------------------------
 
-    async def _docker(self, workspace: Path, image: str, network: str, *command: str) -> tuple[int, str]:
+    async def _docker(
+        self, workspace: Path, image: str, network: str, *command: str, environment: Path | None = None,
+    ) -> tuple[int, str]:
         """Run `command` in a locked-down container. Returns its exit status and the end of its output."""
         name = f"work4me-{uuid4().hex}"
         args = [
@@ -470,6 +562,8 @@ class OpenCodeExecutor:
             "--env", "HOME=/tmp", "--mount", f"type=bind,src={workspace},dst=/workspace",
             "--workdir", "/workspace",
         ]
+        if environment is not None:
+            args.extend(("--env-file", str(environment)))
         # A fixed container-side watchdog also bounds execution after daemon death.
         try:
             code, out, err = await _process(*args, "--entrypoint", "/usr/bin/timeout", image,
@@ -492,8 +586,11 @@ class OpenCodeExecutor:
 
     async def _install(self, dependencies: Path, image: str) -> tuple[int, str]:
         """`npm ci` from the package files in `dependencies`. Always leaves a node_modules folder on success."""
-        code, output = await self._docker(dependencies, image, "bridge",
-                                          "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+        command = ("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+        code, output = await self._docker(dependencies, image, "bridge", *command)
+        # Locks generated with the legacy resolver can require the same flag at install time.
+        if code == 1 and re.search(r"npm (?:error|ERR!) code ERESOLVE\b", output):
+            code, output = await self._docker(dependencies, image, "bridge", *command, "--legacy-peer-deps")
         if not code:
             # npm creates no node_modules for a project without dependencies.
             (dependencies / "node_modules").mkdir(exist_ok=True)
@@ -501,9 +598,34 @@ class OpenCodeExecutor:
 
     # -- final tests ---------------------------------------------------------------
 
-    async def _test(self, ctx: AttemptContext, root: Path, candidate: str) -> None:
+    def _test_environment(self, ref: str, root: Path) -> Path:
+        source = self._test_env_dir / f"{ref}.env"
+        try:
+            values = parse_env_file(source.read_text(encoding="utf-8"), str(source))
+        except (OSError, UnicodeError):
+            raise AttemptFailure(
+                "setup", f"Cannot read test environment {ref} at {source}", retryable=True, stage="test",
+                details={"testEnvRef": ref},
+            ) from None
+        except ConfigError as exc:
+            raise AttemptFailure("setup", str(exc), retryable=True, stage="test",
+                                 details={"testEnvRef": ref}) from None
+        missing = sorted(key for key, value in values.items() if not value)
+        if missing:
+            raise AttemptFailure(
+                "setup", f"Test environment {ref} needs values for {', '.join(missing)}", retryable=True,
+                stage="test", details={"testEnvRef": ref, "missingVariables": missing},
+            )
+        # Keep a single copy for both suites and all their reruns in this attempt.
+        # Docker receives a file path. The file lives outside every mounted workspace.
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, prefix="test-env-", delete=False) as stream:
+            stream.writelines(f"{key}={value}\n" for key, value in values.items())
+            return Path(stream.name)
+
+    async def _test(
+        self, ctx: AttemptContext, root: Path, candidate: str, environment: Path | None, image: str,
+    ) -> None:
         claim = ctx.claim
-        image = await self._image_id()
         ctx.progress("test", f"Using Node test image {image}")
         checkout = root / "unit"
         await _checkout(claim, candidate, checkout)
@@ -515,9 +637,10 @@ class OpenCodeExecutor:
                 raise AttemptFailure("setup", f"node-npm requires a regular {name}", retryable=True)
             shutil.copyfile(path, dependencies / name)
         ctx.progress("test", "Installing locked Node dependencies in a separate container")
-        code, _ = await self._install(dependencies, image)
+        code, output = await self._install(dependencies, image)
         if code:
-            raise AttemptFailure("setup", "npm ci failed in the dependency container", retryable=True)
+            raise AttemptFailure("setup", "npm ci failed in the dependency container", retryable=True, stage="test",
+                                 details={"command": "npm ci", "exitCode": code, "output": output})
         for suite in ("unit", "integration"):
             if suite == "integration":
                 checkout = root / suite
@@ -528,10 +651,12 @@ class OpenCodeExecutor:
                 shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
             )
             ctx.progress("test", f"Running {suite} command on {candidate}", suite=suite)
-            code, _ = await self._docker(checkout, image, "none", *claim.inputs[suite])
+            command = claim.inputs[suite]
+            code, output = await self._docker(checkout, image, "none", *command, environment=environment)
             if code:
-                kind = "setup" if code in (124, 125, 126, 127, 137) else "test"
-                raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True)
+                kind = "setup" if code in _CONTAINER_FAILURES else "test"
+                raise AttemptFailure(kind, f"{suite} command exited with status {code}", retryable=True, stage="test",
+                                     details={"suite": suite, "command": command, "exitCode": code, "output": output})
             ctx.progress("test", f"{suite} command passed on {candidate}", suite=suite)
 
     def _review_record(self, claim: Claim) -> tuple[list[str] | None, str | None]:
@@ -548,9 +673,22 @@ class OpenCodeExecutor:
             covered = None
         return covered, verdict if verdict in ("approved", "rejected") else None
 
+    def _review_file(self, claim: Claim) -> str | None:
+        prefix = f"{claim.job_id}-attempt-"
+        suffix = "-review.md"
+        reports = []
+        for path in self._state_dir.glob(f"{prefix}*{suffix}"):
+            attempt = path.name.removeprefix(prefix).removesuffix(suffix)
+            if attempt.isascii() and attempt.isdigit():
+                reports.append((int(attempt), path))
+        return str(max(reports)[1]) if reports else None
+
     async def run(self, ctx: AttemptContext) -> None:
-        if ctx.claim.inputs["testProfile"] != "node-npm" or ctx.claim.inputs.get("testEnvRef") is not None:
-            raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm with no testEnvRef", retryable=False)
+        if ctx.claim.inputs["testProfile"] != "node-npm":
+            raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm", retryable=False)
+        ref = ctx.claim.inputs.get("testEnvRef")
+        if ref is not None and self._test_bypass:
+            raise AttemptFailure("setup", "testEnvRef requires WORK4ME_OPENCODE_TESTS=true", retryable=True)
         claim = ctx.claim
         reached = checkpoint_index(claim.resume_checkpoint)
 
@@ -570,26 +708,18 @@ class OpenCodeExecutor:
                 checkpoint("integrate", "feature_integrated",
                            f"Published the reviewed change to {claim.result_branch} at {reviewed}")
                 # 3. Test: Work4Me's checks with check-fix turns, then the final tests in fresh checkouts.
-                # TEMPORARY: while TEST_BYPASS is set, testing is a placeholder that always passes.
-                if TEST_BYPASS:
+                if self._test_bypass:
                     candidate = reviewed
-                    if not await self._test_placeholder(ctx, reviewed):
-                        raise AttemptFailure("test", "the testing placeholder failed", retryable=True)
                     checkpoint("test", "candidate_committed", f"Testing bypassed: candidate is the reviewed {reviewed}")
-                    checkpoint("test", "tests_passed", f"Testing bypassed (placeholder): no command ran on {reviewed}")
+                    checkpoint("test", "tests_passed", f"Testing bypassed by configuration: no command ran on {reviewed}")
                     result = "bypassed"
                 else:
-                    candidate = ctx.git_candidate()
-                    if candidate is None:
-                        candidate = await self._check_loop(ctx, root, reviewed)
-                        ctx.record_git_candidate(candidate)
-                    checkpoint("test", "candidate_committed", f"Checks passed on {candidate}")
-                    if reached < checkpoint_index("tests_passed"):
-                        await self._test(ctx, root, candidate)
-                        checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
+                    environment = self._test_environment(ref, root) if ref is not None else None
+                    candidate = await self._test_loop(ctx, root, reviewed, environment, checkpoint)
+                    checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
                     result = "passed"
                 # 4. Commit the tested change on top of the reviewed one.
-                ctx.progress("deliver", "Recording the passed tests on the branch")
+                ctx.progress("deliver", f"Publishing the result on the branch (tests {result})")
                 unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
                 tested = await publish_tested(
                     claim, reviewed, candidate,
@@ -609,8 +739,8 @@ class OpenCodeExecutor:
                     "fixture": False,
                     "acCoverage": covered,
                     "reviewVerdict": verdict,
-                    "reviewFile": str(self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"),
-                }, f"Published {'reviewed (tests bypassed)' if TEST_BYPASS else 'tested'} commit {tested} "
+                    "reviewFile": self._review_file(claim),
+                }, f"Published {'reviewed (tests bypassed)' if self._test_bypass else 'tested'} commit {tested} "
                    f"on {claim.result_branch}")
         except GitDeliveryError as exc:
             raise AttemptFailure("git", str(exc), retryable=True) from exc
@@ -638,14 +768,16 @@ class _Checks:
     """
 
     def __init__(self, executor: OpenCodeExecutor, ctx: AttemptContext, root: Path, workspace: Path,
-                 location: str, worktree: str, synced: tuple[str | None, str | None]) -> None:
+                 location: str, worktree: str, synced: tuple[str | None, str | None], environment: Path | None,
+                 image: str) -> None:
         self._executor = executor
         self._ctx = ctx
         self._root = root
         self._workspace = workspace
         self._location = location
         self._worktree = worktree
-        self._image: str | None = None
+        self._image = image
+        self._environment = environment
         # The package files the lock file is known to match: the submitted ones, then each regenerated pair.
         self._synced = synced
         self._runs = 0
@@ -663,29 +795,32 @@ class _Checks:
                            f"--prefix={directory}/")
         return directory
 
-    async def run(self, label: str) -> tuple[bool, str]:
-        """(passed, report). The report is Markdown for the implementer and the state folder."""
+    async def run(
+        self, label: str, first_suite: str | None, *, force_lock: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        """Return whether checks passed, their Markdown report, and the first failing suite."""
         executor = self._executor
         ctx = self._ctx
         claim = ctx.claim
-        if self._image is None:
-            self._image = await executor._image_id()
         self._runs += 1
         sections = [f"# Work4Me checks {label}\n",
                     f"Work4Me ran these on the staged change in a clean {executor._image} container, the same "
                     "way its final tests run.\n"]
-        if self._package_digests() != self._synced:
+        regenerate = force_lock or self._package_digests() != self._synced
+        if regenerate:
             ctx.progress("test", f"Regenerating package-lock.json from package.json {label}")
             install = ("npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund")
             note = "regenerated from package.json"
             lock_dir = await self._export(f"lock-{self._runs}")
             code, output = await executor._docker(lock_dir, self._image, "bridge", *install)
+            _check_infrastructure("lockfile regeneration", code, output, npm=True)
             if code:
                 # npm's peer resolver can fail (or crash) on a valid package.json. Its legacy resolver
-                # ignores peer ranges, as npm 6 did, and the result still installs with plain `npm ci`.
+                # ignores peer ranges, as npm 6 did.
                 lock_dir = await self._export(f"lock-{self._runs}")
                 code, legacy_output = await executor._docker(lock_dir, self._image, "bridge", *install,
                                                              "--legacy-peer-deps")
+                _check_infrastructure("lockfile regeneration", code, legacy_output, npm=True)
                 output = f"{output}\n\nWith --legacy-peer-deps:\n{legacy_output}"
                 note = ("regenerated from package.json with --legacy-peer-deps, because npm could not resolve "
                         "peer dependencies without it")
@@ -694,7 +829,7 @@ class _Checks:
                 sections.append(f"## package-lock.json: regenerating it from package.json failed (exit {code})\n\n"
                                 + _fence(output) + "\nFix package.json so npm can resolve every dependency, "
                                 "without changing the versions of dependencies the project already had.\n")
-                return False, "\n".join(sections)
+                return False, "\n".join(sections), None
             shutil.copyfile(regenerated, self._workspace / "package-lock.json")
             await delivery_git(self._location, self._worktree, "add", "-A", "--", ":/")
             self._synced = self._package_digests()
@@ -703,7 +838,7 @@ class _Checks:
         if package is None or lock is None:
             sections.append("## package.json and package-lock.json are required\n\n"
                             "Keep a regular package.json at the project root.\n")
-            return False, "\n".join(sections)
+            return False, "\n".join(sections), None
         dependencies = self._root / f"dependencies-{package[:12]}-{lock[:12]}"
         if not (dependencies / "node_modules").is_dir():
             ctx.progress("test", f"Installing locked dependencies for the checks {label}")
@@ -713,24 +848,42 @@ class _Checks:
             for name in ("package.json", "package-lock.json"):
                 shutil.copyfile(self._workspace / name, dependencies / name)
             code, output = await executor._install(dependencies, self._image)
+            _check_infrastructure("npm ci", code, output, npm=True)
             if code:
                 await asyncio.to_thread(shutil.rmtree, dependencies)
+                # Even the pinned base can contain an out-of-date lockfile. Try once
+                # without spending a repair turn or asking the agent to edit the lock.
+                if not regenerate and "in sync" in output and "package-lock.json" in output:
+                    return await self.run(label, first_suite, force_lock=True)
                 sections.append(f"## npm ci failed (exit {code})\n\n" + _fence(output))
-                return False, "\n".join(sections)
-        passed = True
-        for suite in ("unit", "integration"):
+                return False, "\n".join(sections), None
+        failed_suite = None
+        suites = ("integration", "unit") if first_suite == "integration" else ("unit", "integration")
+        for suite in suites:
             command = claim.inputs[suite]
             checkout = await self._export(f"check-{suite}")
             await asyncio.to_thread(
                 shutil.copytree, dependencies / "node_modules", checkout / "node_modules", symlinks=True,
             )
             ctx.progress("test", f"Checking {label}: {suite} command {' '.join(command)}", suite=suite)
-            code, output = await executor._docker(checkout, self._image, "none", *command)
+            code, output = await executor._docker(checkout, self._image, "none", *command,
+                                                  environment=self._environment)
             await asyncio.to_thread(shutil.rmtree, checkout)
+            _check_infrastructure(suite, code, output)
             if code:
-                passed = False
+                failed_suite = failed_suite or suite
                 sections.append(f"## {suite}: `{' '.join(command)}` failed (exit {code})\n\n" + _fence(output))
             else:
                 sections.append(f"## {suite}: `{' '.join(command)}` passed\n")
-        ctx.progress("test", f"Checks {label} {'passed' if passed else 'failed'}")
-        return passed, "\n".join(sections)
+        ctx.progress("test", f"Checks {label} {'failed' if failed_suite else 'passed'}")
+        return failed_suite is None, "\n".join(sections), failed_suite
+
+
+def _check_infrastructure(command: str, code: int, output: str, *, npm: bool = False) -> None:
+    network_failure = npm and re.search(
+        r"\bnpm (?:error|ERR!) code (?:EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|ENOTFOUND|ETIMEDOUT|E401|E403)\b",
+        output,
+    )
+    if code and (code in _CONTAINER_FAILURES or network_failure):
+        raise AttemptFailure("setup", f"{command} could not run (exit {code})", retryable=True, stage="test",
+                             details={"command": command, "exitCode": code, "output": output})

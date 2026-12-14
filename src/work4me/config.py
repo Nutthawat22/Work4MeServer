@@ -37,6 +37,7 @@ _KNOWN_KEYS = frozenset(
         "WORK4ME_OPENCODE_AUTH",
         "WORK4ME_OPENCODE_CONFIG",
         "WORK4ME_NODE_IMAGE",
+        "WORK4ME_OPENCODE_TESTS",
     }
 )
 # Selects the config file itself, so it is read from the environment only.
@@ -64,6 +65,7 @@ class Settings:
     opencode_auth: Path | None = None
     node_image: str = "node:22-bookworm-slim"
     opencode_config: dict[str, Any] | None = field(default=None, repr=False)
+    opencode_tests: bool = True
 
     @property
     def database_path(self) -> Path:
@@ -103,6 +105,7 @@ class Settings:
             settings["fixtureStepDelay"] = self.fixture_step_delay
         if self.runner == "opencode":
             settings["nodeImage"] = self.node_image
+            settings["opencodeTests"] = self.opencode_tests
         return settings
 
 
@@ -244,6 +247,10 @@ def load_settings(
         if coding_model is None and opencode_config is not None:
             coding_model = opencode_config.get("model")
 
+    tests = text("WORK4ME_OPENCODE_TESTS") or "true"
+    if tests not in ("true", "false"):
+        raise ConfigError("WORK4ME_OPENCODE_TESTS must be true or false")
+
     return Settings(
         config_path=path,
         config_loaded=loaded,
@@ -258,6 +265,7 @@ def load_settings(
         opencode_auth=auth_path,
         node_image=text("WORK4ME_NODE_IMAGE") or "node:22-bookworm-slim",
         opencode_config=opencode_config,
+        opencode_tests=tests == "true",
     )
 
 

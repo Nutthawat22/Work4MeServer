@@ -58,7 +58,7 @@ Use the complete UTF-8 Markdown contents for `planMd` and `specMd`, up to 2 MiB 
 }
 ```
 
-For `opencode`, use `testProfile: "node-npm"` and replace both fixture commands with checks supported by the pinned repository. The checkout needs a root `package.json` and `package-lock.json`, and must be free of symlinks. Omit `testEnvRef` for this runner. Both checks run in separate containers without network access. Add the optional `prompt` string when the job needs extra context.
+For `opencode`, use `testProfile: "node-npm"` and replace both fixture commands with checks supported by the pinned repository. The checkout needs a root `package.json` and `package-lock.json`, and must be free of symlinks. Supply `testEnvRef` only for a named test environment configured on the daemon. Both checks run in separate containers without network access. Add the optional `prompt` string when the job needs extra context.
 
 ## Follow, retry, and verify
 
@@ -79,7 +79,7 @@ Each line is a separate Work4Me prompt. Substitute the ID returned by `submit`.
 {"version":1,"op":"cancel","jobId":"j1"}
 ```
 
-For real delivery, require a terminal `job` snapshot with `state: "complete"` and a result with `gitDelivered: true` and `fixture: false`. Verify that `git -C "$repo" rev-parse --verify "refs/heads/$branch"` equals the returned commit. With the `opencode` runner, that commit is the tested commit, whose parent is `reviewedCommit`. A failed snapshot that carries `reviewedCommit` means the change passed review and the branch holds it, but the job failed later, usually in testing (error kind `test`). Error kind `checks` means Work4Me's own checks kept failing before review, and `review` means the AC check never passed: its message names the uncovered criteria, and `error.details` holds `missingCriteria`, `coveredCriteria`, `findings`, `reviewFile` and `roundHistory`. For a Git fixture, `gitDelivered: true` still identifies a real branch, and `fixture: true` identifies simulated checks.
+For real delivery, require a terminal `job` snapshot with `state: "complete"` and a result with `gitDelivered: true` and `fixture: false`. Verify that `git -C "$repo" rev-parse --verify "refs/heads/$branch"` equals the returned commit. With the `opencode` runner, require `result.unit` and `result.integration` to both equal `passed` for verified delivery. A value of `bypassed` means the daemon skipped testing. The branch head has `reviewedCommit` as its parent. A failed snapshot that carries `reviewedCommit` means the change passed review and the branch holds it, but the job failed later, usually in testing (error kind `test`). Error kind `checks` means Work4Me's own checks kept failing after AC review, and `review` means the AC check never passed: its message names the uncovered criteria, and `error.details` holds `missingCriteria`, `coveredCriteria`, `findings`, `reviewFile` and `roundHistory`. For a Git fixture, `gitDelivered: true` still identifies a real branch, and `fixture: true` identifies simulated checks.
 
 For AI-SDLC's Code stage, use the separate skill folder [`ai-sdlc-provider/`](../../ai-sdlc-provider/SKILL.md) instead of this raw protocol.
 
