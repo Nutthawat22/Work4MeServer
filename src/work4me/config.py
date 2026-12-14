@@ -38,6 +38,7 @@ _KNOWN_KEYS = frozenset(
         "WORK4ME_OPENCODE_CONFIG",
         "WORK4ME_NODE_IMAGE",
         "WORK4ME_OPENCODE_TESTS",
+        "WORK4ME_ORDER_BENCHMARK",
     }
 )
 # Selects the config file itself, so it is read from the environment only.
@@ -66,6 +67,7 @@ class Settings:
     node_image: str = "node:22-bookworm-slim"
     opencode_config: dict[str, Any] | None = field(default=None, repr=False)
     opencode_tests: bool = True
+    order_benchmark: Path | None = None
 
     @property
     def database_path(self) -> Path:
@@ -106,6 +108,7 @@ class Settings:
         if self.runner == "opencode":
             settings["nodeImage"] = self.node_image
             settings["opencodeTests"] = self.opencode_tests
+            settings["orderBenchmark"] = self.order_benchmark is not None
         return settings
 
 
@@ -247,6 +250,16 @@ def load_settings(
         if coding_model is None and opencode_config is not None:
             coding_model = opencode_config.get("model")
 
+    benchmark = text("WORK4ME_ORDER_BENCHMARK") if runner == "opencode" else None
+    order_benchmark = Path(benchmark).expanduser() if benchmark else None
+    if order_benchmark is not None:
+        if not order_benchmark.is_absolute():
+            raise ConfigError("WORK4ME_ORDER_BENCHMARK must be an absolute path")
+        for name in ("verify.mjs", "app/package.json", "app/package-lock.json"):
+            source = order_benchmark / name
+            if not source.is_file() or source.is_symlink():
+                raise ConfigError(f"WORK4ME_ORDER_BENCHMARK requires a regular {name}")
+
     tests = text("WORK4ME_OPENCODE_TESTS") or "true"
     if tests not in ("true", "false"):
         raise ConfigError("WORK4ME_OPENCODE_TESTS must be true or false")
@@ -266,6 +279,7 @@ def load_settings(
         node_image=text("WORK4ME_NODE_IMAGE") or "node:22-bookworm-slim",
         opencode_config=opencode_config,
         opencode_tests=tests == "true",
+        order_benchmark=order_benchmark,
     )
 
 

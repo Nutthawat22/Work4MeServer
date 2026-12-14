@@ -68,9 +68,10 @@ class Checks:
     unit: list[str]
     integration: list[str]
     source: str
+    profile: str = TEST_PROFILE
 
     def to_dict(self) -> dict[str, Any]:
-        return {"unit": self.unit, "integration": self.integration, "source": self.source}
+        return {"unit": self.unit, "integration": self.integration, "source": self.source, "testProfile": self.profile}
 
 
 def _argv_list(value: Any) -> bool:
@@ -81,27 +82,45 @@ def _regular(path: Path) -> bool:
     return path.is_file() and not path.is_symlink()
 
 
-def discover_checks(project: Path) -> Checks:
+def discover_checks(project: Path, revision: str | None = None) -> Checks:
     """The unit and integration commands Work4Me runs for `project`.
 
     A root `work4me.json` with `unit` and `integration` argv arrays wins.
     Otherwise both come from `package.json` scripts: the first usable script in
     each preference list, preferring a different script for each suite.
     """
+    if revision:
+        listing = git(project, "ls-tree", revision, "--", "package.json", "package-lock.json", CHECKS_FILE)
+        modes = {line.split("\t")[1]: line.split()[0] for line in listing.splitlines()}
+    else:
+        modes = {}
+
+    def regular(name: str) -> bool:
+        return modes.get(name) in ("100644", "100755") if revision else _regular(project / name)
+
+    def read(name: str) -> str:
+        if revision:
+            return git(project, "show", f"{revision}:{name}")
+        return (project / name).read_text(encoding="utf-8")
+
     for name in ("package.json", "package-lock.json"):
-        if not _regular(project / name):
-            raise Refusal(f"Work4Me needs a regular {name} at the root of {project} (test profile {TEST_PROFILE})")
-    override = project / CHECKS_FILE
-    if override.exists():
+        if not regular(name):
+            raise Refusal(f"Work4Me needs a regular {name} at the root of {project}")
+    if CHECKS_FILE in modes or (not revision and os.path.lexists(project / CHECKS_FILE)):
         try:
-            data = json.loads(override.read_text(encoding="utf-8")) if _regular(override) else None
+            data = json.loads(read(CHECKS_FILE)) if regular(CHECKS_FILE) else None
         except (OSError, ValueError):
             data = None
         if not isinstance(data, dict) or not _argv_list(data.get("unit")) or not _argv_list(data.get("integration")):
             raise Refusal(f"{CHECKS_FILE} must be a JSON object with non-empty unit and integration string arrays")
-        return Checks(list(data["unit"]), list(data["integration"]), CHECKS_FILE)
+        profile = data.get("testProfile", TEST_PROFILE)
+        if profile not in (TEST_PROFILE, "node-postgres"):
+            raise Refusal(f"Unsupported testProfile in {CHECKS_FILE}")
+        if data.get("testEnvRef") is not None:
+            raise Refusal(f"{CHECKS_FILE} cannot select a daemon test environment")
+        return Checks(list(data["unit"]), list(data["integration"]), CHECKS_FILE, profile)
     try:
-        package = json.loads((project / "package.json").read_text(encoding="utf-8"))
+        package = json.loads(read("package.json"))
     except (OSError, ValueError):
         raise Refusal("package.json is not valid JSON") from None
     scripts = package.get("scripts") if isinstance(package, dict) else None
@@ -435,11 +454,13 @@ class AiSdlcBridge(AcpBridge):
             raise Refusal("the prompt has no request text")
         self._update(job, status="running", phase="prepare", message="Preparing the job")
         base = await asyncio.to_thread(prepare_base, config.project, config.commit_prefix)
+        if await asyncio.to_thread(discover_checks, config.project, base.commit) != config.checks:
+            raise Refusal("Test configuration changed since configure. Open a new session for this revision.")
         plan, spec = split_request(text)
         submit = {
             "version": PROTOCOL_VERSION, "op": "submit", "requestId": f"aisdlc-{session.session_id}",
             "repository": str(config.project), "baseCommit": base.commit, "planMd": plan, "specMd": spec,
-            "testProfile": TEST_PROFILE, "unit": config.checks.unit, "integration": config.checks.integration,
+            "testProfile": config.checks.profile, "unit": config.checks.unit, "integration": config.checks.integration,
             "prompt": text,
         }
         ack = await self._call(submit)
@@ -475,6 +496,12 @@ class AiSdlcBridge(AcpBridge):
         candidate = result.get("commit")
         if not result.get("gitDelivered") or not isinstance(candidate, str):
             raise Refusal(f"Work4Me job {job.job_id} finished without a Git delivery; is the daemon a fixture?")
+        if config.checks.profile == "node-postgres":
+            if (result.get("testProfile") != config.checks.profile or result.get("fixture") is not False
+                    or result.get("testedCommit") != candidate or not result.get("testExecutionId")
+                    or not result.get("profileDigest") or result.get("unit") != "passed"
+                    or result.get("integration") != "passed"):
+                raise Refusal("Missing verified node-postgres delivery evidence")
         self._update(job, phase="deliver", message="Delivering the tested commit into the worktree")
         title = task_title(spec, text)
         prefix = f"{config.commit_prefix} " if config.commit_prefix else ""
@@ -489,6 +516,8 @@ class AiSdlcBridge(AcpBridge):
         self._update(job, status="done", phase="deliver", outcome="passed", error=None,
                      message=f"Delivered Work4Me job {job.job_id} at {delivery['head']}",
                      implementation_result_path=str(path), delivery=delivery, tasks=record["tasks"],
+                     tested_commit=candidate, test_execution_id=result.get("testExecutionId"),
+                     profile_digest=result.get("profileDigest"),
                      ac_coverage=record["ac_coverage"], unit_tests=None, **review,
                      review_verdict=result.get("reviewVerdict"), review_file=result.get("reviewFile"))
         self._say(session, f"Delivered Work4Me job {job.job_id}: {delivery['mode']} at {delivery['head']}")
@@ -545,13 +574,14 @@ class AiSdlcBridge(AcpBridge):
             "schema_version": 1, "provider": "work4me", "session_id": job.session_id, "job_id": job.job_id,
             "outcome": "passed", "base_commit": base.head, "reviewed_commit": result.get("reviewedCommit"),
             "tested_commit": candidate, "work4me_branch": result.get("branch"),
+            "test_execution_id": result.get("testExecutionId"), "profile_digest": result.get("profileDigest"),
             "review_verdict": result.get("reviewVerdict"), "review_file": result.get("reviewFile"),
             "delivered_head": delivery["head"], "delivery": delivery, "tasks": [task],
             "ac_coverage": [{"ac_id": c, "tasks": [TASK_ID], "files": files} for c in criteria],
             "ac_coverage_source": "work4me_review" if isinstance(covered, list) else None,
             "checks": {"unit": {"command": config.checks.unit, "result": result.get("unit")},
                        "integration": {"command": config.checks.integration, "result": result.get("integration")},
-                       "source": config.checks.source},
+                       "source": config.checks.source, "testProfile": config.checks.profile},
             "lint": "not_run", "unit_tests": None, "documents": list(DOCUMENT_PATHS),
         }
 

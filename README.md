@@ -89,7 +89,7 @@ For a portable setup, put both files in a directory of your choice and run `work
 
 When no Work4Me OpenCode JSON file is present, `WORK4ME_CODING_MODEL` selects the model and Work4Me uses the device's OpenCode `auth.json` unless you specify `WORK4ME_OPENCODE_AUTH`. With a Work4Me OpenCode JSON file, the runner uses the configured provider settings and any explicitly selected credential file.
 
-Use `"testProfile": "node-npm"`. The pilot uses one implementation session at a time and requires a checkout without symbolic links. Submit both command arrays even while testing is bypassed.
+Use `"testProfile": "node-npm"` for ordinary npm projects. The pilot uses one implementation session at a time and requires a checkout without symbolic links. Submit both command arrays even while testing is bypassed.
 
 By default, the OpenCode job runs in this order.
 
@@ -101,15 +101,39 @@ The state folder keeps the last review for each attempt as `<jobId>-attempt-<n>-
 
 When testing is enabled, the Node/npm path uses a root `package.json` and `package-lock.json` and defaults to the local Docker image `node:22-bookworm-slim`. Set `WORK4ME_NODE_IMAGE` to use a different image. Work4Me synchronizes the lockfile as needed, installs locked dependencies with lifecycle scripts disabled, and runs both commands in offline containers. If npm reports a stale base lockfile, Work4Me regenerates it once before asking for code repairs. It retries lockfile generation and peer resolution failures during installation with `--legacy-peer-deps`.
 
-A final failure is confirmed when the same suite fails twice with the same exit code and output. Different failures across clean runs require a retry. Failed checks and confirmed final-suite failures share a budget of five code repair turns per job. Each repair receives recent failures and diffs, and the next check runs the failing suite first. Work4Me stops after two turns with the same candidate and failure. Setup failures keep the candidate and budget for a retry. Read `repairRoundsUsed` in job status, the latest report in `<jobId>-attempt-<n>-checks.md`, and the job history in `<jobId>-check-history.md`. The reviewed commit stays on the branch until source repairs pass a read-only review and both final suites pass in fresh checkouts of the exact commit Work4Me delivers.
+For offline commands, a final failure is confirmed when the same suite fails twice with the same exit code and output. Different failures across clean runs require a retry. Failed checks and confirmed final-suite failures share a budget of five code repair turns per job. Each repair receives recent failures and diffs, and the next check runs the failing suite first. Work4Me stops after two turns with the same candidate and failure. Setup failures keep the candidate and budget for a retry. Read `repairRoundsUsed` in job status, the latest report in `<jobId>-attempt-<n>-checks.md`, and the job history in `<jobId>-check-history.md`. The reviewed commit stays on the branch until source repairs pass a read-only review and both final suites pass in fresh checkouts of the exact commit Work4Me delivers.
+
+### Order benchmark through ACP and AI-SDLC
+
+The opt-in `node-postgres` profile targets the [order retry API](docs/benchmarks/order-retry.md). It requires that fixture's schema, npm scripts, health endpoint and order contract. Other Node projects should keep `node-npm`.
+
+From the Work4Me checkout, start an OpenCode daemon with the trusted benchmark directory outside the submitted project. Keep the verifier, reference solution and dependency manifests under daemon operator control.
+
+```sh
+docker pull node:22-bookworm-slim
+docker pull postgres:16-alpine
+WORK4ME_ORDER_BENCHMARK="$PWD/benchmarks/order-retry" uv run --locked work4me serve --runner opencode
+```
+
+Alternatively, set `WORK4ME_ORDER_BENCHMARK` to that absolute directory in the daemon's `work4me.env` and restart it. Keep testing enabled and omit `testEnvRef`. Use only the contents of [app/](benchmarks/order-retry/app/) as the target repository. Include these fields in the ACP submit request. For AI-SDLC, the same object belongs in the project's tracked [work4me.json](benchmarks/order-retry/app/work4me.json).
+
+```json
+{
+  "testProfile": "node-postgres",
+  "unit": ["npm", "test"],
+  "integration": ["npm", "run", "test:integration"]
+}
+```
+
+The unit suite runs offline. Each integration run gets a fresh internal Docker network, PostgreSQL database and API. Work4Me runs the submitted client, independently checks all six order criteria including an API restart, and verifies cleanup before delivery. An unsupported profile, disabled stack testing or named stack environment fails before coding. The adapter rechecks its selection against the pinned Git revision and refuses to deliver an unverified stack result. Its status and saved result include `checks.testProfile`, `tested_commit`, `test_execution_id` and `profile_digest`.
 
 ### Test receipts
 
 Each staged check and final verification gets a separate execution ID. SQLite stores one receipt per completed suite in `suite_receipts`, including the staged Git tree or final commit, command, image ID, profile digest, environment reference, start time, elapsed milliseconds, exit code and bounded output. The digest covers the profile name, image ID and environment reference. Environment values are excluded. The daemon upgrades a version 1 database to version 2 on startup. Back up the state directory before upgrading if you need to run an older daemon again.
 
-Successful tested jobs return `result.testExecutionId` and `result.profileDigest`. Both final receipts must match the same attempt, execution, SHA, profile and submitted commands before Work4Me records success and again before it advances the branch. Missing or inconsistent evidence causes a retryable `verification` failure without a repair charge. Explicitly bypassed jobs have neither evidence field.
+Successful tested jobs return `result.testProfile`, `result.testExecutionId` and `result.profileDigest`. Stack digests also cover the PostgreSQL image and verifier. Both final receipts must match the same attempt, execution, SHA, profile and submitted commands before Work4Me records success and again before it advances the branch. Missing or inconsistent evidence causes a retryable `verification` failure without a repair charge. Explicitly bypassed jobs omit the evidence fields.
 
-To try a named test environment, submit `"testEnvRef": "billing"` and create `test-env/billing.env` beside the daemon's `work4me.env`. Put non-secret test values in that file as `KEY=VALUE` lines. Leave a required value blank to have Work4Me report the variable name as a retryable setup error. After supplying the value, retry the same job to reuse its reviewed commit. The daemon reads the file again on each attempt and passes it only to the offline suite containers. Work4Me masks literal environment values in suite output before saving receipts and reports. Use synthetic values because transformed or partial values may still appear.
+For `node-npm`, to try a named test environment, submit `"testEnvRef": "billing"` and create `test-env/billing.env` beside the daemon's `work4me.env`. Put non-secret test values in that file as `KEY=VALUE` lines. Leave a required value blank to have Work4Me report the variable name as a retryable setup error. After supplying the value, retry the same job to reuse its reviewed commit. The daemon reads the file again on each attempt and passes it only to the offline suite containers. Work4Me masks literal environment values in suite output before saving receipts and reports. Use synthetic values because transformed or partial values may still appear.
 
 Configure your ACP client with `work4me` as the executable and `acp` as its argument. Use the installed executable's full path if the client has a different `PATH`. The client launches this command and communicates over stdin and stdout.
 
@@ -155,6 +179,7 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 | `WORK4ME_OPENCODE_AUTH` | Device's OpenCode `auth.json` when no Work4Me OpenCode JSON is present | Absolute path to an OpenCode credential file |
 | `WORK4ME_NODE_IMAGE` | `node:22-bookworm-slim` | Local Docker image for Node checks |
 | `WORK4ME_OPENCODE_TESTS` | `true` | Set to `false` to skip Docker checks and final tests |
+| `WORK4ME_ORDER_BENCHMARK` | unset | Absolute path to the trusted order benchmark. Enables `node-postgres` with testing turned on. |
 | `WORK4ME_MAX_SESSIONS` | `4` | Concurrency ceiling, recorded on each attempt |
 | `WORK4ME_FIXTURE_STEP_DELAY` | `0.05` | Seconds between fixture steps |
 | `WORK4ME_LOG_LEVEL` | `INFO` | Log level for stderr logging |
@@ -243,6 +268,14 @@ WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_opencode_checks.py -k
 
 The [order retry benchmark](docs/benchmarks/order-retry.md) exercises a Node API and PostgreSQL independently of the daemon. Run `python3 benchmarks/order-retry/run.py` to verify the original defect and two fresh runs of the reference fix.
 
-The internal [Node and PostgreSQL stack supervisor](docs/application-stack-testing.md#phase-3-runtime-and-recovery) runs the benchmark in disposable containers and reconciles interrupted resources on daemon startup. Run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack.py` to exercise it. OpenCode submissions still require `node-npm`.
+The internal [Node and PostgreSQL stack supervisor](docs/application-stack-testing.md#phase-3-runtime-and-recovery) runs the benchmark in disposable containers and reconciles interrupted resources on daemon startup. Run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack.py` to exercise it.
 
 The [stack repair control](docs/application-stack-testing.md#phase-4-repair-and-delivery) uses the OpenCode job runner with scripted agent responses. Run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack_repair.py` to verify setup retry, one repair, independent order checks and Git delivery on real Docker. This internal benchmark requires no model credentials.
+
+Run `./scripts/test-stack` for the Docker acceptance tests, including ACP reconnect and AI-SDLC worktree delivery with scripted agent responses. The tests require Git, Bubblewrap, local Node and PostgreSQL images, and npm registry access.
+
+To run the [live benchmark](docs/application-stack-testing.md#phase-5-public-profile-and-validation), use the following command. It calls your configured model provider and may incur charges. The test uses a temporary daemon, state directory, socket and repository.
+
+```sh
+WORK4ME_LIVE_TEST=1 uv run --locked pytest -q -s tests/test_stack_acp.py -k live_order_benchmark
+```

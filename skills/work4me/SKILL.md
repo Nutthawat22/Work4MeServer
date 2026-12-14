@@ -60,6 +60,8 @@ Use the complete UTF-8 Markdown contents for `planMd` and `specMd`, up to 2 MiB 
 
 For `opencode`, use `testProfile: "node-npm"` and replace both fixture commands with checks supported by the pinned repository. The checkout needs a root `package.json` and `package-lock.json`, and must be free of symlinks. Supply `testEnvRef` only for a named test environment configured on the daemon. Both checks run in separate containers without network access. Add the optional `prompt` string when the job needs extra context.
 
+For the order retry benchmark only, use `testProfile: "node-postgres"`, `unit: ["npm", "test"]` and `integration: ["npm", "run", "test:integration"]`. The daemon must have a trusted `WORK4ME_ORDER_BENCHMARK` directory and testing enabled. Omit `testEnvRef`. Require matching `result.testProfile`, `result.testExecutionId`, `result.profileDigest` and both passing suites. If the profile is unavailable, report the error without switching to offline checks.
+
 ## Follow, retry, and verify
 
 Read `session/update` notifications for the current session with `params.update.sessionUpdate == "agent_message_chunk"`. JSON-decode `params.update.content.text` to read the Work4Me payload. Correlate the final JSON-RPC reply with the prompt's RPC ID. A JSON-RPC `error` is a protocol failure. A Work4Me payload with `type: "error"` is a job request error. `stopReason: "end_turn"` marks the end of the prompt.

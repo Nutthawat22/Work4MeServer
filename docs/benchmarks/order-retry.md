@@ -1,6 +1,6 @@
 # Benchmark 01 — Retrying an order
 
-Original task for the [application-stack testing plan](../application-stack-testing.md). Phase 1 provides a standalone Docker benchmark. The internal [Phase 4 repair control](../../tests/test_stack_repair.py) runs this task through automated repair and Git delivery with scripted model responses. Public profile selection remains pending.
+Original task for the [application-stack testing plan](../application-stack-testing.md). Phase 1 provides a standalone Docker benchmark. The internal [Phase 4 repair control](../../tests/test_stack_repair.py) runs this task through automated repair and Git delivery with scripted model responses. See [Phase 5](../application-stack-testing.md#phase-5-public-profile-and-validation) for public ACP and AI-SDLC validation.
 
 ## Run the controls
 
@@ -14,7 +14,7 @@ python3 benchmarks/order-retry/run.py
 
 For the automated checks, run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_order_retry.py`. Without that variable, pytest checks that the patch applies without starting Docker.
 
-The [supervisor](../../benchmarks/order-retry/run.py) copies the [baseline project](../../benchmarks/order-retry/app/) into a temporary directory. It reports the baseline Git tree, immutable local image IDs and SHA-256 hashes of the [verifier](../../benchmarks/order-retry/verify.mjs), [reference patch](../../benchmarks/order-retry/reference.patch) and supervisor as the first JSON line. The pinned baseline tree is `aac92f1d6e337d0737e1217b7d004c69aad39e0b`. Only the contents of `app/` belong in a future agent checkout. Its `work4me.json` describes the proposed profile and is not yet supported by the daemon.
+The [supervisor](../../benchmarks/order-retry/run.py) copies the [baseline project](../../benchmarks/order-retry/app/) into a temporary directory. It reports the baseline Git tree, immutable local image IDs and SHA-256 hashes of the [verifier](../../benchmarks/order-retry/verify.mjs), [reference patch](../../benchmarks/order-retry/reference.patch) and supervisor as the first JSON line. The pinned baseline tree is `aac92f1d6e337d0737e1217b7d004c69aad39e0b`. Only the contents of `app/` belong in the agent checkout. Its `work4me.json` selects the opt-in `node-postgres` profile.
 
 Expect three more JSON lines. The baseline must pass its own suites, then fail AC-2 with HTTP 201 and two rows. Both reference runs must pass AC-1 through AC-6. The script exits successfully only when the negative and positive controls behave as expected. Each run uses a fresh internal network and PostgreSQL data in memory, with no published ports. The host supervisor restarts only the API for AC-6 and removes the owned containers and network afterward.
 

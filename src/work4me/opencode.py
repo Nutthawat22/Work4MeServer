@@ -128,9 +128,9 @@ class _Session:
 class OpenCodeExecutor:
     """Opt-in Node pilot. Runs one implementer and a separate read-only review."""
 
-    def __init__(self, settings: Settings, *, order_benchmark: Path | None = None) -> None:
+    def __init__(self, settings: Settings) -> None:
         # Only a trusted host can select this fixture. Never resolve it from a submitted checkout.
-        self._order_benchmark = order_benchmark
+        self._order_benchmark = settings.order_benchmark
         assert settings.coding_model is not None
         self._coding_model = settings.coding_model
         self._review_model = settings.orchestrator_model or settings.coding_model
@@ -730,7 +730,8 @@ class OpenCodeExecutor:
                 evidence = {}
                 if not self._test_bypass:
                     require_final_receipts(ctx, verified, candidate, suites.profile)
-                    evidence = {"testExecutionId": verified.execution_id, "profileDigest": suites.profile.digest}
+                    evidence = {"testExecutionId": verified.execution_id, "profileDigest": suites.profile.digest,
+                                "testProfile": suites.profile.name}
                 tested = await publish_tested(
                     claim, reviewed, candidate,
                     f"Work4Me tests {result} for {claim.job_id}\n\nunit: {unit} ({result})\n"

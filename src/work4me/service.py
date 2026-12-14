@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from . import gitrepo
-from .errors import JOB_NOT_FOUND, REQUEST_CONFLICT, Work4MeError
+from .errors import INVALID_REQUEST, JOB_NOT_FOUND, REQUEST_CONFLICT, Work4MeError
 from .model import QUEUED, RUNNING, TERMINAL_EVENT_KINDS, TERMINAL_STATES, format_job_id
 from .protocol import (
     CancelRequest,
@@ -85,6 +85,15 @@ class JobService:
         record = self._store.lookup_request(req.request_id)
         if record is not None:
             return await self._replay_submit(record, req)
+        # Replay is independent of the current daemon's profile settings.
+        if req.test_profile == "node-postgres":
+            if not self._job_settings.get("orderBenchmark") or not self._job_settings.get("opencodeTests"):
+                raise Work4MeError(INVALID_REQUEST, "node-postgres requires an enabled OpenCode order benchmark",
+                                   field="testProfile")
+            if req.test_env_ref is not None:
+                raise Work4MeError(INVALID_REQUEST, "node-postgres uses a private test environment", field="testEnvRef")
+        elif self._job_settings.get("runner") == "opencode" and req.test_profile != "node-npm":
+            raise Work4MeError(INVALID_REQUEST, "Unsupported OpenCode test profile", field="testProfile")
         repository = await self._resolve_repository(req.repository)
         await self._verify_commit(repository, req.base_commit)
         fingerprint = submit_fingerprint(req, repository)

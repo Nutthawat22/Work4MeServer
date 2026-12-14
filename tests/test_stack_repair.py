@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,7 +88,7 @@ def test_setup_retry_then_repair_and_exact_delivery(repo, workdir, monkeypatch):
 
     monkeypatch.setattr(NodePostgresStack, "_node", interrupt_first_probe)
     monkeypatch.setattr(OpenCodeExecutor, "_agent", agent)
-    runner = JobRunner(store, OpenCodeExecutor(settings, order_benchmark=BENCHMARK), metadata)
+    runner = JobRunner(store, OpenCodeExecutor(replace(settings, order_benchmark=BENCHMARK)), metadata)
 
     async def attempt():
         await runner._run_attempt(store.claim_next(metadata))
@@ -187,7 +188,7 @@ def test_delivery_rechecks_stack_evidence(change):
 def test_final_confirmation_compares_assertion_identity(repo, workdir, monkeypatch, second_id):
     settings = load_settings({"WORK4ME_RUNNER": "opencode", "WORK4ME_CODING_MODEL": "test/script",
                               "WORK4ME_STATE_DIR": str(workdir), "XDG_CONFIG_HOME": str(workdir / "config")})
-    executor = OpenCodeExecutor(settings, order_benchmark=BENCHMARK)
+    executor = OpenCodeExecutor(replace(settings, order_benchmark=BENCHMARK))
     calls = []
     session = SimpleNamespace(location=f"--git-dir={repo.path}/.git", worktree=f"--work-tree={repo.path}")
     ctx = SimpleNamespace(progress=lambda *args, **kwargs: None)
@@ -219,7 +220,7 @@ def test_stack_cannot_bypass_or_select_its_own_verifier(workdir, trusted, enable
     settings = load_settings({"WORK4ME_RUNNER": "opencode", "WORK4ME_CODING_MODEL": "test/script",
                               "WORK4ME_STATE_DIR": str(workdir), "XDG_CONFIG_HOME": str(workdir / "config"),
                               "WORK4ME_OPENCODE_TESTS": str(enabled).lower()})
-    executor = OpenCodeExecutor(settings, order_benchmark=BENCHMARK if trusted else None)
+    executor = OpenCodeExecutor(replace(settings, order_benchmark=BENCHMARK if trusted else None))
     ctx = SimpleNamespace(claim=SimpleNamespace(inputs={"testProfile": "node-postgres", "testEnvRef": ref}))
     with pytest.raises(AttemptFailure) as error:
         asyncio.run(executor.run(ctx))
