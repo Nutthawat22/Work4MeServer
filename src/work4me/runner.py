@@ -73,6 +73,12 @@ class AttemptContext:
             self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, candidate)
         return candidate
 
+    def begin_stack(self, execution_id: str, engine: str) -> str:
+        return self._store.begin_stack(self.claim.job_no, self.attempt, execution_id, engine)
+
+    def finish_stack(self, token: str) -> None:
+        self._store.finish_stack(token)
+
     def record_receipt(self, receipt: dict[str, Any]) -> None:
         self._store.record_receipt(self.claim.job_no, self.attempt, receipt)
 

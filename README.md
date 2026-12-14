@@ -242,3 +242,5 @@ WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_opencode_checks.py -k
 ```
 
 The [order retry benchmark](docs/benchmarks/order-retry.md) exercises a Node API and PostgreSQL independently of the daemon. Run `python3 benchmarks/order-retry/run.py` to verify the original defect and two fresh runs of the reference fix.
+
+The internal [Node and PostgreSQL stack supervisor](docs/application-stack-testing.md#phase-3-runtime-and-recovery) runs the benchmark in disposable containers and reconciles interrupted resources on daemon startup. Run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack.py` to exercise it. OpenCode submissions still require `node-npm`.

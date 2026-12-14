@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import signal
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -19,6 +18,7 @@ from .config import Settings, parse_env_file
 from .errors import ConfigError
 from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
 from .model import DOCUMENT_PATHS, checkpoint_index
+from .process import ProcessTimeout, run_process as _process
 from .profiles import SUITES, OfflineNodeExecutor, SuiteExecutor, SuiteRun, require_final_receipts
 from .runner import AttemptContext, AttemptFailure
 from .store import Claim
@@ -34,10 +34,6 @@ AGENT_TIMEOUT_S = 60 * 60
 #: How much of a failed command's output goes back to the implementer.
 OUTPUT_LIMIT = 6000
 _CONTAINER_FAILURES = (124, 125, 126, 127, 137)
-
-
-class ProcessTimeout(Exception):
-    pass
 
 
 _CRITERION = re.compile(r"\bAC-[0-9]{1,4}\b")
@@ -67,39 +63,6 @@ def uncovered_criteria(spec: str, review: str) -> list[str]:
     """AC IDs the specification names that the review's `COVERED:` line does not, in specification order."""
     covered = set(covered_criteria(review))
     return [criterion for criterion in dict.fromkeys(_CRITERION.findall(spec)) if criterion not in covered]
-
-
-async def _tail(stream: asyncio.StreamReader, limit: int) -> bytes:
-    tail = bytearray()
-    while chunk := await stream.read(65536):
-        tail.extend(chunk)
-        if len(tail) > limit:
-            del tail[:-limit]
-    return bytes(tail)
-
-
-async def _process(*argv: str, timeout: int) -> tuple[int, bytes, bytes]:
-    # This subprocess group is ours even when running in a shared daemon.
-    proc = await asyncio.create_subprocess_exec(
-        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, start_new_session=True,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    try:
-        out, err, code = await asyncio.wait_for(
-            asyncio.gather(_tail(proc.stdout, 4 * 1024 * 1024), _tail(proc.stderr, 65536), proc.wait()),
-            timeout,
-        )
-    except (asyncio.CancelledError, TimeoutError) as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await proc.communicate()
-        if isinstance(exc, TimeoutError):
-            raise ProcessTimeout(f"{Path(argv[0]).name} exceeded {timeout} seconds") from exc
-        raise
-    return code, out, err
 
 
 async def _checkout(claim: Claim, commit: str, workspace: Path) -> Claim:

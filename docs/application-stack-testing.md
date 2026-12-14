@@ -56,13 +56,29 @@ Direct ACP clients submit these fields with the usual pinned job. AI-SDLC reads 
 
 The daemon owns the profile and Docker arguments. Start with a built-in manifest for Node 22 and PostgreSQL 16, resolved to local image IDs. Use a disposable database with synthetic credentials and a fresh data directory. Wait for a database query, run `npm run migrate` and `npm run seed`, then start `npm start` on `0.0.0.0:3000`. Require HTTP 200 from `http://api:3000/health` with a successful database query. Inject `DATABASE_URL` only into database consumers and `BASE_URL` into the HTTP client. Use a separate read-only database account for the independent benchmark verifier. Keep the expected results and verifier outside agent-editable files. Validate a starting budget of 30 seconds per readiness probe, 60 seconds per setup command, 230 seconds for the integration command and 450 seconds overall, with a separate bounded cleanup window. Reject arbitrary Compose files, build directives, mounts and network settings in project configuration.
 
+## Phase 3 runtime and recovery
+
+The internal [stack supervisor](../src/work4me/stack.py) accepts a fresh execution ID, resolved local image IDs and a disposable Git-free export containing locked dependencies. Each Node container copies its read-only input to private temporary storage. The database uses a 512 MiB temporary data directory. The API, setup commands and independent verifier have separate roles. Only the verifier receives read-only SQL access. The submitted client receives the API URL. The supervisor returns per-step outcomes after cleanup. Phase 4 will interpret them for repair and delivery.
+
+Before creating a network, Work4Me records the Docker engine ID and an ownership token in SQLite. The token combines the state database identity, job, attempt and execution ID. Docker resources carry the token as the `work4me.stack` label. Cleanup checks names and labels, removes containers by ID before the network and verifies an empty inventory. Cleanup has a separate 30-second timeout. The daemon repeats unfinished cleanup under its state lock before reconciling interrupted jobs. A state database without pending stacks requires no Docker connection at startup.
+
+If recovery fails, restore access to the original Docker engine and restart the daemon. For unexpected resources, inspect `docker ps -a --filter label=work4me.stack` and `docker network ls --filter label=work4me.stack` against the pending token. The daemon preserves the journal and refuses startup if it cannot establish ownership or verify cleanup. It does not remove resources by a shared name prefix.
+
+Run the [supervisor tests](../tests/test_stack.py) with local Node 22 and PostgreSQL 16 images and npm registry access for dependency preparation.
+
+```sh
+WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack.py
+```
+
+The restart test injects a test executor into a separate daemon process, kills it after Docker creates the database but before the executor receives its ID, and restarts the daemon against the same state directory. It checks that the interrupted job is retryable and an unrelated container survives. The profile is still unavailable through ordinary ACP and AI-SDLC requests.
+
 ## Implementation order and exit criteria
 
 | Step | Deliverable | Evidence required before moving on |
 | --- | --- | --- |
 | 1. Establish the benchmark (verified) | Check in a minimal npm fixture, locked dependencies, migrations, seed, external verifier and known-good patch. | The untouched baseline fails the duplicate-order assertion while health and existing tests pass. The reference patch passes twice with fresh data. |
 | 2. Extract suite execution (implemented for node-npm) | Introduce the profile interface and structured receipts. Route both current execution paths through it. | Existing offline tests and the real Docker repair test still pass. Reject mismatched SHA, profile or suite receipts. |
-| 3. Supervise the stack | Implement the Docker lifecycle, timeouts, ownership journal and restart reconciliation. | Run the reference patch on real Docker. Cancel during startup and during tests, kill the daemon after resource creation, then restart. Verify zero owned leftovers and an unrelated control container remains running. |
+| 3. Supervise the stack (internal implementation) | Implement the Docker lifecycle, timeouts, ownership journal and restart reconciliation. | Run the reference patch on real Docker. Cancel during startup and during tests, kill the daemon after resource creation, then restart. Verify zero owned leftovers and an unrelated control container remains running. |
 | 4. Connect repair and delivery | Feed structured stack evidence into checks and final verification. Bind delivery to verified receipts. | Script a faulty implementation and one successful repair. Verify exactly one charge, an unchanged reviewed parent, fresh data on every run and matching final SHAs. Break readiness, correct setup and retry with zero extra charges. |
 | 5. Expose and validate | Enable explicit profile selection through ACP and AI-SDLC, update client guidance and add an opt-in Docker test lane. | Submit the benchmark through ACP, reconnect and inspect receipts. Run through AI-SDLC and verify the delivered tree. Separately report a live OpenCode run, including model, elapsed time, repair count and outcome. |
 

@@ -16,6 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .errors import JOB_NOT_FAILED, JOB_NOT_FOUND, NOT_RETRYABLE, Work4MeError
 from .model import (
@@ -465,6 +466,26 @@ class Store:
         if job is None or job["state"] != RUNNING or job["current_attempt"] != attempt:
             raise StaleAttempt(f"{format_job_id(job_no)} attempt {attempt} is no longer running")
         return job
+
+    def begin_stack(self, job_no: int, attempt: int, execution_id: str, engine: str) -> str:
+        """Journal ownership before the first Docker mutation, even if its reply is lost."""
+        with self._write() as db:
+            self._running_job(db, job_no, attempt)
+            db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('stack_owner', ?)", (uuid4().hex,))
+            owner = db.execute("SELECT value FROM meta WHERE key = 'stack_owner'").fetchone()[0]
+            token = f"{owner}-j{job_no}-a{attempt}-{execution_id}"
+            db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (f"stack_pending:{token}", engine))
+            return token
+
+    def pending_stacks(self) -> dict[str, str]:
+        """Map each unfinished ownership token to the Docker engine that created it."""
+        with self._read() as db:
+            rows = db.execute("SELECT key, value FROM meta WHERE key GLOB 'stack_pending:*'")
+            return {row["key"].removeprefix("stack_pending:"): row["value"] for row in rows}
+
+    def finish_stack(self, token: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM meta WHERE key = ?", (f"stack_pending:{token}",))
 
     def record_receipt(self, job_no: int, attempt: int, receipt: dict[str, Any]) -> None:
         with self._write() as db:

@@ -28,6 +28,7 @@ from .errors import INTERNAL_ERROR, INVALID_REQUEST, ConfigError, Work4MeError
 from .protocol import FollowRequest, decode_json_line, encode_json_line, parse_request
 from .runner import JobRunner, build_executor
 from .service import ChangeNotifier, JobService
+from .stack import StackError, reconcile_stacks
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -155,6 +156,10 @@ class Daemon:
             )
             notifier = ChangeNotifier()
             store = Store(settings.database_path, on_change=notifier.fire)
+            try:
+                await reconcile_stacks(store)
+            except StackError as exc:
+                raise DaemonError(f"Cannot reconcile interrupted Docker stacks: {exc}") from exc
             for job_id in store.reconcile_interrupted():
                 log.warning("%s was running when the previous daemon stopped; marked failed (retryable)", job_id)
             if settings.runner == "opencode":
