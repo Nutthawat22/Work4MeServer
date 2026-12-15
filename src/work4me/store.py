@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -482,21 +482,47 @@ class Store:
             raise StaleAttempt(f"{format_job_id(job_no)} attempt {attempt} is no longer running")
         return job
 
-    def begin_stack(self, job_no: int, attempt: int, execution_id: str, engine: str) -> str:
-        """Journal ownership before the first Docker mutation, even if its reply is lost."""
+    def begin_stack(self, job_no: int, attempt: int, execution_id: str, engine: str,
+                    cleanup_order: Sequence[str] | None = None) -> str:
+        """Journal ownership before the first Docker mutation, even if its reply is lost.
+
+        The cleanup order is persisted with the engine so that recovery never needs the
+        profile that created the stack. Without one, recovery uses the legacy order roles.
+        """
         with self._write() as db:
             self._running_job(db, job_no, attempt)
             db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('stack_owner', ?)", (uuid4().hex,))
             owner = db.execute("SELECT value FROM meta WHERE key = 'stack_owner'").fetchone()[0]
             token = f"{owner}-j{job_no}-a{attempt}-{execution_id}"
-            db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (f"stack_pending:{token}", engine))
+            value = engine if cleanup_order is None else json.dumps(
+                {"engine": engine, "cleanupOrder": list(cleanup_order)}, separators=(",", ":"))
+            db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (f"stack_pending:{token}", value))
             return token
 
     def pending_stacks(self) -> dict[str, str]:
         """Map each unfinished ownership token to the Docker engine that created it."""
+        return {token: engine for token, (engine, _) in self.pending_stack_records().items()}
+
+    def pending_stack_records(self) -> dict[str, tuple[str, list[str] | None]]:
+        """Map each unfinished token to (engine, persisted cleanup order or None for legacy stacks).
+
+        A record that cannot be decoded keeps its raw value as the engine, so cleanup
+        fails closed on an engine mismatch instead of guessing resource names.
+        """
         with self._read() as db:
-            rows = db.execute("SELECT key, value FROM meta WHERE key GLOB 'stack_pending:*'")
-            return {row["key"].removeprefix("stack_pending:"): row["value"] for row in rows}
+            rows = db.execute("SELECT key, value FROM meta WHERE key GLOB 'stack_pending:*'").fetchall()
+        records: dict[str, tuple[str, list[str] | None]] = {}
+        for row in rows:
+            token, value = row["key"].removeprefix("stack_pending:"), row["value"]
+            order = None
+            if value.startswith("{"):
+                try:
+                    data = json.loads(value)
+                    value, order = data["engine"], data["cleanupOrder"]
+                except (ValueError, KeyError, TypeError):
+                    order = []
+            records[token] = (value, order)
+        return records
 
     def finish_stack(self, token: str) -> None:
         with self._write() as db:

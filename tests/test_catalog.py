@@ -35,8 +35,8 @@ def profiles(workdir, repo):
 
 
 @pytest.mark.parametrize("name,roles", [
-    (NAME, ("db", "schema", "backend", "probe", "client")),
-    ("stateless-v1", ("web", "probe", "client")),
+    (NAME, ("db", "schema", "backend", "probe", "client", "diagnose")),
+    ("stateless-v1", ("web", "probe", "client", "diagnose")),
 ])
 def test_examples(name, roles):
     data = example(name)
@@ -57,7 +57,7 @@ def test_examples(name, roles):
     ("version", True), ("version", 2), ("id", "wrong"), ("image", "local"),
     ("repositories", []), ("repositories", ["relative"]), ("repositories", ["/a/../b"]),
     ("runtime", "python"), ("services.0.type", "redis"), ("services.0.database", "bad name"),
-    ("services", example()["services"] * 2), ("setup.0.id", "backend"), ("setup.0.argv", "npm test"),
+    ("services", example()["services"] * 2), ("setup.0.id", "backend"), ("setup.0.id", "network"), ("setup.0.argv", "npm test"),
     ("setup.0.argv", []), ("setup.0.argv", ["npm", 1]), ("setup.0.database", "unknown"),
     ("applications", []), ("applications", example()["applications"] * 2),
     ("applications.0.port", False), ("applications.0.port", 65536), ("applications.0.mounts", []),
@@ -83,7 +83,7 @@ def test_verifier_is_registered_and_pinned():
         parse_definition(data, NAME)
     plans = [parse_definition(data, NAME, order_digest=c * 64).plan for c in "ab"]
     assert plans[0].snapshot()["digest"] != plans[1].snapshot()["digest"]
-    assert plans[0].roles[-3:] == ("verify", "probe2", "recheck")
+    assert plans[0].roles[-4:] == ("verify", "probe2", "recheck", "diagnose")
 
 
 def test_loader_rejects_untrusted_sources(profiles, repo):

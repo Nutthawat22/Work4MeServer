@@ -10,4 +10,4 @@ for image in node:22-bookworm-slim postgres:16-alpine; do
 done
 export WORK4ME_DOCKER_TEST=1
 unset WORK4ME_LIVE_TEST
-exec uv run --locked pytest -q tests/test_order_retry.py tests/test_stack.py tests/test_stack_repair.py tests/test_stack_acp.py -k 'not live_order_benchmark'
+exec uv run --locked pytest -q tests/test_order_retry.py tests/test_stack.py tests/test_profile_stack.py tests/test_stack_repair.py tests/test_stack_acp.py -k 'not live_order_benchmark'

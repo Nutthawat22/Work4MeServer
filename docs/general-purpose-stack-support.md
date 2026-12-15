@@ -1,6 +1,6 @@
 # General-purpose application-stack testing
 
-**Phase 6 implemented. Generic execution remains disabled.** The [order benchmark](application-stack-testing.md) demonstrated the complete workflow. The next goal is for an operator to onboard a different application by supplying configuration and tests, without editing Work4Me's Python code.
+**Phases 6 and 7 implemented. Generic execution remains disabled.** The [order benchmark](application-stack-testing.md) demonstrated the complete workflow. The next goal is for an operator to onboard a different application by supplying configuration and tests, without editing Work4Me's Python code.
 
 ## First release decision
 
@@ -110,4 +110,14 @@ Use a tiny notes API to expose accidental coupling to the order fixture. It list
 
 Roll out with the profile directory unset by default. To stop new admissions, disable the relevant profile and restart the daemon. Preserve pending cleanup records and previously accepted job history. Do not silently change a queued job's test contract. Keep the original order compatibility path available throughout migration.
 
-**Next implementation ticket** — Phase 7 will use the resolved roles in the Docker supervisor and persist recovery details before resource creation. Prove cleanup after a restart with the profile removed.
+## Phase 7 status
+
+`stack.ProfileStack` now runs a resolved `catalog.Plan`. The order benchmark is expressed as the fixed `ORDER_PLAN`, so its roles, commands, database name and `api:3000/health` target are unchanged. `NodePostgresStack` remains as a compatibility name.
+
+- The plan supplies the service alias and database name, setup commands and limits, application argv, alias, port and readiness path and status. Commands with a database binding receive `DATABASE_URL`. The application receives `PORT`. Probes and the client use `BASE_URL=http://<application>:<port>`. A plan without a service never starts PostgreSQL or resolves its image.
+- Before the first Docker mutation, the store journals the engine and the plan's full cleanup order (including `diagnose`) as JSON. The supervisor refuses to create any role outside that order. Recovery reads only the journal, so it works after a profile is removed or renamed. Token-only records from earlier releases still use the legacy order roles. An undecodable or invalid record fails closed and keeps the journal.
+- `network` is now a reserved role ID because it names the stack network during inventory.
+- [benchmarks/notes-api](../benchmarks/notes-api/app) is the second benchmark (port 8080, `/readyz`, `db:init`, `serve`, `test`, `test:http`). The app is the failing baseline: `PUT` echoes the new text without saving it, so a later read returns the old text. `reference.patch` makes it persist.
+- `tests/test_profile_stack.py` runs in `scripts/test-stack`. On Docker, the baseline fails only the persistence assertion (the 404 check passes) and the reference passes twice on fresh databases. Two concurrent notes executions have distinct networks and credentials, no host ports, cannot read each other's notes and cannot reach each other's database. The file also covers a stateless stack, cancellation during setup and testing, and a daemon killed after creation that restarts without `WORK4ME_PROFILE_DIR`. Only owned resources disappear and an unrelated `w4m-*` container survives. The order reference tests still pass.
+
+**Next implementation ticket** — Phase 8 moves fixture-specific verification and repair rules behind verifier and evidence interfaces.

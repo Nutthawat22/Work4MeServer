@@ -16,7 +16,10 @@ RUNTIMES = {"node22-npm": "node:22-bookworm-slim"}
 SERVICES = {"postgres16": "postgres:16-alpine"}
 LIMITS = {"readySeconds": 30, "setupSeconds": 60, "suiteSeconds": 230, "totalSeconds": 450}
 RESERVED = {"node-npm", "node-postgres", "fixture", "git-fixture"}
+# Names the supervisor creates itself. "network" is the inventory key of the stack network.
+SUPERVISOR_ROLES = frozenset({"probe", "probe2", "client", "verify", "recheck", "diagnose", "network"})
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,61}[a-z0-9]|[a-z]")
+ROLE_NAME = _NAME
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,8 @@ class Plan:
         roles.extend((self.application.id, "probe", "client"))
         if self.verification.mode == "independent":
             roles.extend(("verify", "probe2", "recheck"))
+        # The supervisor may probe again after a failed check to separate outages from assertions.
+        roles.append("diagnose")
         return tuple(roles)
 
     def snapshot(self) -> dict[str, Any]:
@@ -205,7 +210,7 @@ def parse_definition(data: Any, name: str, *, order_digest: str | None = None) -
     if _object(data["client"], "client", "target")["target"] != application.id:
         raise ConfigError("Client target must name the application")
     names = [application.id, *(s.id for s in commands)] + ([db.id] if db else [])
-    if len(names) != len(set(names)) or set(names) & {"probe", "probe2", "client", "verify", "recheck", "diagnose"}:
+    if len(names) != len(set(names)) or set(names) & SUPERVISOR_ROLES:
         raise ConfigError("Duplicate or reserved role")
     verify = _object(data["verification"], "verification", "mode", "id version")
     if verify == {"mode": "project"}:

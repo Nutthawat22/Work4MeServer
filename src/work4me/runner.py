@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
@@ -74,11 +74,14 @@ class AttemptContext:
             self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, candidate)
         return candidate
 
-    def begin_stack(self, execution_id: str, engine: str) -> str:
-        return self._store.begin_stack(self.claim.job_no, self.attempt, execution_id, engine)
+    def begin_stack(self, execution_id: str, engine: str, cleanup_order: Sequence[str] | None = None) -> str:
+        return self._store.begin_stack(self.claim.job_no, self.attempt, execution_id, engine, cleanup_order)
 
     def pending_stacks(self) -> dict[str, str]:
-        return {token: engine for token, engine in self._store.pending_stacks().items()
+        return {token: engine for token, (engine, _) in self.pending_stack_records().items()}
+
+    def pending_stack_records(self) -> dict[str, tuple[str, list[str] | None]]:
+        return {token: record for token, record in self._store.pending_stack_records().items()
                 if f"-{self.job_id}-" in token}
 
     def finish_stack(self, token: str) -> None:

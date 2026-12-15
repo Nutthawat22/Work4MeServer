@@ -658,9 +658,9 @@ class OpenCodeExecutor:
     async def _stack_executor(self, ctx: AttemptContext, root: Path) -> StackExecutor:
         assert self._order_benchmark is not None
         docker = Docker()
-        for token, engine in ctx.pending_stacks().items():
+        for token, (engine, roles) in ctx.pending_stack_records().items():
             try:
-                await cleanup(docker, token, engine)
+                await cleanup(docker, token, engine, roles)
             except StackError as exc:
                 raise AttemptFailure("cleanup", str(exc), retryable=True, stage="test") from exc
             ctx.finish_stack(token)
