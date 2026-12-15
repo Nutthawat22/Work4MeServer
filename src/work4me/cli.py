@@ -45,7 +45,27 @@ def main(argv: list[str] | None = None) -> int:
     aisdlc = commands.add_parser("ai-sdlc-acp", help="run the ACP agent for AI-SDLC's external Code stage")
     aisdlc.add_argument("--config", type=Path, help="config file (default: $XDG_CONFIG_HOME/work4me/work4me.env)")
     aisdlc.add_argument("--socket", type=Path, help="daemon socket (default: from configuration)")
+    profiles = commands.add_parser("profiles", help="validate daemon-managed stack profiles")
+    check = profiles.add_subparsers(dest="action", required=True).add_parser("check", help="check a pinned project")
+    check.add_argument("name")
+    check.add_argument("--repository", type=Path, required=True)
+    check.add_argument("--commit", help="full commit SHA (default: HEAD)")
+    check.add_argument("--config", type=Path, help="daemon settings file")
     args = parser.parse_args(argv)
+
+    if args.command == "profiles":
+        import asyncio
+        import json
+
+        from .profile_check import check_profile
+
+        try:
+            report = asyncio.run(check_profile(args.name, args.repository, args.commit, args.config))
+        except ConfigError as exc:
+            print(f"work4me: profile check failed: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0
 
     if args.command == "init":
         from .init_config import init_config

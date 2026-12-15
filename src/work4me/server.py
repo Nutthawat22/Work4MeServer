@@ -155,7 +155,7 @@ class Daemon:
                 settings.socket_path.with_name(settings.socket_path.name + ".lock"), f"socket {settings.socket_path}"
             )
             notifier = ChangeNotifier()
-            store = Store(settings.database_path, on_change=notifier.fire)
+            store = Store(settings.database_path, on_change=notifier.fire, catalog=settings.catalog)
             try:
                 await reconcile_stacks(store)
             except StackError as exc:

@@ -103,6 +103,16 @@ When testing is enabled, the Node/npm path uses a root `package.json` and `packa
 
 For offline commands, a final failure is confirmed when the same suite fails twice with the same exit code and output. Different failures across clean runs require a retry. Failed checks and confirmed final-suite failures share a budget of five code repair turns per job. Each repair receives recent failures and diffs, and the next check runs the failing suite first. Work4Me stops after two turns with the same candidate and failure. Setup failures keep the candidate and budget for a retry. Read `repairRoundsUsed` in job status, the latest report in `<jobId>-attempt-<n>-checks.md`, and the job history in `<jobId>-check-history.md`. The reviewed commit stays on the branch until source repairs pass a read-only review and both final suites pass in fresh checkouts of the exact commit Work4Me delivers.
 
+### Validate a general-purpose stack profile
+
+Phase 6 supports read-only checks. Copy an [example profile](examples/profiles/) into an operator-controlled directory outside the project, update its repository allowlist and commit the [project inputs](docs/general-purpose-stack-support.md#phase-6-preflight) in the target repository.
+
+```sh
+WORK4ME_PROFILE_DIR=/etc/work4me/profiles uv run --locked work4me profiles check notes-api-v1 --repository /srv/work4me/notes
+```
+
+The checker reads the checkout's HEAD by default. Use `--commit` with a full SHA to check another revision. It inspects local images without pulling them or starting containers. Generic profiles remain disabled for job submission.
+
 ### Order benchmark through ACP and AI-SDLC
 
 The opt-in `node-postgres` profile targets the [order retry API](docs/benchmarks/order-retry.md). It requires that fixture's schema, npm scripts, health endpoint and order contract. Other Node projects should keep `node-npm`.
@@ -179,6 +189,7 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 | `WORK4ME_OPENCODE_AUTH` | Device's OpenCode `auth.json` when no Work4Me OpenCode JSON is present | Absolute path to an OpenCode credential file |
 | `WORK4ME_NODE_IMAGE` | `node:22-bookworm-slim` | Local Docker image for Node checks |
 | `WORK4ME_OPENCODE_TESTS` | `true` | Set to `false` to skip Docker checks and final tests |
+| `WORK4ME_PROFILE_DIR` | unset | Absolute directory of operator-managed JSON stack profiles for validation. |
 | `WORK4ME_ORDER_BENCHMARK` | unset | Absolute path to the trusted order benchmark. Enables `node-postgres` with testing turned on. |
 | `WORK4ME_MAX_SESSIONS` | `4` | Concurrency ceiling, recorded on each attempt |
 | `WORK4ME_FIXTURE_STEP_DELAY` | `0.05` | Seconds between fixture steps |

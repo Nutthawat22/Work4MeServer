@@ -92,6 +92,9 @@ class JobService:
                                    field="testProfile")
             if req.test_env_ref is not None:
                 raise Work4MeError(INVALID_REQUEST, "node-postgres uses a private test environment", field="testEnvRef")
+        elif self._store.catalog.contains(req.test_profile):
+            raise Work4MeError(INVALID_REQUEST, "Profile is validation-only. Use work4me profiles check",
+                               field="testProfile")
         elif self._job_settings.get("runner") == "opencode" and req.test_profile != "node-npm":
             raise Work4MeError(INVALID_REQUEST, "Unsupported OpenCode test profile", field="testProfile")
         repository = await self._resolve_repository(req.repository)
@@ -138,7 +141,8 @@ class JobService:
 
     def retry(self, req: RetryRequest) -> dict[str, Any]:
         fingerprint = retry_fingerprint(req)
-        outcome = self._store.accept_retry(req, fingerprint)
+        outcome = self._store.accept_retry(req, fingerprint,
+                                           tests_enabled=self._job_settings.get("opencodeTests", False))
         if isinstance(outcome, RequestRecord):
             if outcome.op != "retry" or outcome.fingerprint != fingerprint:
                 raise Work4MeError(

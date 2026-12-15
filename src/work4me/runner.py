@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
+from .errors import ConfigError
 from .git_delivery import GitDeliveryError, build_candidate, publish_candidate, publish_tested
 from .model import CHECKPOINTS, DOCUMENT_PATHS, STAGES, checkpoint_index
 from .store import Claim, StaleAttempt, Store
@@ -181,6 +182,13 @@ class JobRunner:
             if claim.admitted_runner != runner and "opencode" in (claim.admitted_runner, runner):
                 raise AttemptFailure("setup", f"Restart the daemon with the job's runner ({claim.admitted_runner})",
                                      retryable=True)
+            if claim.profile_snapshot is not None:
+                try:
+                    self._store.catalog.recheck(claim.profile_snapshot, claim.inputs["testProfile"], claim.repository,
+                                                tests=claim.settings.get("opencodeTests", False))
+                except ConfigError as exc:
+                    raise AttemptFailure("profile", f"{exc}. Submit a new job", retryable=False) from exc
+                raise AttemptFailure("profile", "Generic profile execution is not enabled", retryable=True)
             execution = asyncio.create_task(self._executor.run(ctx), name=f"work4me-{claim.job_id}")
             self._current = (claim.job_no, execution)
             try:

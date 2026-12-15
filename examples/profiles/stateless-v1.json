@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "stateless-v1",
+  "repositories": ["/srv/work4me/stateless/.git"],
+  "runtime": "node22-npm",
+  "services": [],
+  "applications": [
+    {
+      "id": "web",
+      "argv": ["npm", "start"],
+      "port": 9000,
+      "ready": {"httpPath": "/health", "status": 204}
+    }
+  ],
+  "client": {"target": "web"},
+  "verification": {"mode": "project"}
+}

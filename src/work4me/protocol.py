@@ -139,7 +139,7 @@ def _document(obj: dict[str, Any], field: str) -> str:
     return value
 
 
-def _argv(obj: dict[str, Any], field: str) -> tuple[str, ...]:
+def validate_argv(obj: dict[str, Any], field: str) -> tuple[str, ...]:
     if field not in obj:
         raise _invalid(f"{field} is required", field)
     value = obj[field]
@@ -234,8 +234,8 @@ def _parse_submit(obj: dict[str, Any]) -> SubmitRequest:
         plan_md=_document(obj, "planMd"),
         spec_md=_document(obj, "specMd"),
         test_profile=_pattern(obj, "testProfile", _NAME, "1-64 characters of [A-Za-z0-9._-]"),
-        unit=_argv(obj, "unit"),
-        integration=_argv(obj, "integration"),
+        unit=validate_argv(obj, "unit"),
+        integration=validate_argv(obj, "integration"),
         test_env_ref=test_env_ref,
         prompt=prompt,
     )

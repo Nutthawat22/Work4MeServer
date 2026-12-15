@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from .catalog import verifier_digest
 from .model import utc_now
 from .order_evidence import classify, client_assertion, diagnostic, valid_stack_evidence
 from .profiles import ContainerCommand, OfflineNodeExecutor, ResolvedProfile, SuiteReceipt, SuiteRun
@@ -26,10 +26,8 @@ class StackExecutor(OfflineNodeExecutor):
         self._images = images
         self._stack_docker = docker
         self._verifier = verifier
-        digest = hashlib.sha256()
-        for name in ("verify.mjs", "package.json", "package-lock.json"):
-            digest.update(hashlib.sha256((verifier / name).read_bytes()).digest())
-        self.profile = ResolvedProfile("node-postgres", images.node, None, images.postgres, digest.hexdigest())
+        digest = verifier_digest(verifier / "verify.mjs", verifier)
+        self.profile = ResolvedProfile("node-postgres", images.node, None, images.postgres, digest)
 
     async def execute(self, run: SuiteRun, suite: str, checkout: Path, dependencies: Path) -> SuiteReceipt:
         if suite == "unit":

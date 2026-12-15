@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .errors import JOB_NOT_FAILED, JOB_NOT_FOUND, NOT_RETRYABLE, Work4MeError
+from .catalog import Catalog
+from .errors import ConfigError, JOB_NOT_FAILED, JOB_NOT_FOUND, NOT_RETRYABLE, Work4MeError
 from .model import (
     CHECKPOINTS,
     COMPLETE,
@@ -158,6 +159,7 @@ class Claim:
     inputs: dict[str, Any]
     settings: dict[str, Any]
     admitted_runner: str | None = None
+    profile_snapshot: dict[str, Any] | None = None
 
     @property
     def job_id(self) -> str:
@@ -165,7 +167,8 @@ class Claim:
 
 
 class Store:
-    def __init__(self, path: Path, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(self, path: Path, on_change: Callable[[], None] | None = None, *, catalog: Catalog = Catalog()) -> None:
+        self.catalog = catalog
         self._on_change = on_change
         self._changed = False
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=True)
@@ -297,6 +300,10 @@ class Store:
             if existing is not None:
                 return existing
             now = utc_now()
+            if settings.get("runner") == "opencode" and self.catalog.contains(req.test_profile):
+                plan = self.catalog.resolve(req.test_profile, repository, tests=settings.get("opencodeTests", False),
+                                            env_ref=req.test_env_ref)
+                settings = {**settings, "profileSnapshot": plan.snapshot()}
             inputs = submit_inputs(req, repository)
             inputs_json = canonical_json(inputs).decode("utf-8")
             cursor = db.execute(
@@ -351,7 +358,7 @@ class Store:
             )
             return ack
 
-    def accept_retry(self, req: RetryRequest, fingerprint: str) -> dict[str, Any] | RequestRecord:
+    def accept_retry(self, req: RetryRequest, fingerprint: str, *, tests_enabled: bool = True) -> dict[str, Any] | RequestRecord:
         """Create the next attempt for a retryable failed job and requeue it, atomically."""
         with self._write() as db:
             existing = self._request(db, req.request_id)
@@ -374,6 +381,13 @@ class Store:
                     jobId=req.job_id,
                     error=json.loads(job["error_json"]) if job["error_json"] else None,
                 )
+            pinned = json.loads(job["admission_settings_json"]).get("profileSnapshot")
+            if pinned is not None:
+                try:
+                    self.catalog.recheck(pinned, json.loads(job["inputs_json"])["testProfile"],
+                                         job["repository"], tests=tests_enabled)
+                except ConfigError as exc:
+                    raise Work4MeError(NOT_RETRYABLE, f"{exc}. Submit a new job", jobId=req.job_id) from exc
             now = utc_now()
             attempt = job["current_attempt"] + 1
             checkpoint = job["checkpoint"]
@@ -459,6 +473,7 @@ class Store:
                 inputs=json.loads(job["inputs_json"]),
                 settings=settings,
                 admitted_runner=json.loads(job["admission_settings_json"]).get("runner"),
+                profile_snapshot=json.loads(job["admission_settings_json"]).get("profileSnapshot"),
             )
 
     def _running_job(self, db: sqlite3.Connection, job_no: int, attempt: int) -> sqlite3.Row:

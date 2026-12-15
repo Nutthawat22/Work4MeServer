@@ -30,6 +30,8 @@ WORK4ME_RUNNER=opencode
 # Docker checks, automatic repair and final suites are enabled by default.
 # WORK4ME_OPENCODE_TESTS=true
 # WORK4ME_NODE_IMAGE=node:22-bookworm-slim
+# Validation only. Keep profile definitions outside project checkouts.
+# WORK4ME_PROFILE_DIR=/absolute/path/to/profiles
 # Optional node-postgres profile for the order retry benchmark only.
 # WORK4ME_ORDER_BENCHMARK=/absolute/path/to/Work4MeServer/benchmarks/order-retry
 
