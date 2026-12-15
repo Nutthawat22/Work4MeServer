@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from . import gitrepo
-from .catalog import unique_fields
+from .catalog import Plan, unique_fields
 from .config import load_profile_settings
 from .errors import ConfigError, Work4MeError
 from .protocol import validate_argv
@@ -15,18 +15,31 @@ from .stack import Docker, StackError
 
 
 async def _git(common: str, *args: str) -> str:
-    code, output, _ = await gitrepo.run_git(f"--git-dir={common}", *args, isolated=True)
+    try:
+        code, output, _ = await gitrepo.run_git(f"--git-dir={common}", *args, isolated=True)
+    except (OSError, TimeoutError) as exc:
+        raise ConfigError("Cannot read pinned repository inputs") from exc
     if code:
         raise ConfigError("Cannot read pinned repository inputs")
     return output
 
 
-async def _inputs(common: str, sha: str, profile: str) -> tuple[dict, list[tuple[str, ...]]]:
+async def validate_inputs(common: str, sha: str, plan: Plan,
+                          submitted: tuple[tuple[str, ...], ...] | None = None, *,
+                          directory: Path | None = None) -> None:
+    if directory:
+        # A linked checkout may be anywhere, including outside the common Git directory's parent.
+        listing = await _git(common, "worktree", "list", "--porcelain", "-z")
+        if any(directory.is_relative_to(Path(field[9:]).resolve())
+               for field in listing.split("\0") if field.startswith("worktree ")):
+            raise ConfigError("Profile directory must be outside authorized checkouts")
     names = ("package.json", "package-lock.json", "work4me.json")
     listing = await _git(common, "ls-tree", sha, "--", *names)
     modes = {row.split("\t")[1]: row.split()[0] for row in listing.splitlines()}
     inputs = {}
     for name in names:
+        if name == "work4me.json" and submitted is not None and name not in modes:
+            continue
         if modes.get(name) not in ("100644", "100755"):
             raise ConfigError(f"Expected regular {name} in the pinned commit")
         try:
@@ -41,16 +54,22 @@ async def _inputs(common: str, sha: str, profile: str) -> tuple[dict, list[tuple
     version = lock.get("lockfileVersion")
     if type(version) is not int or version not in (1, 2, 3):
         raise ConfigError("Unsupported pinned package-lock.json version")
-    request = inputs["work4me.json"]
-    if request.keys() - {"testProfile", "unit", "integration"}:
-        raise ConfigError("Unsupported fields in pinned work4me.json")
-    if request.get("testProfile") != profile:
-        raise ConfigError("Pinned work4me.json must select this profile and omit testEnvRef")
-    try:
-        commands = [validate_argv(request, suite) for suite in ("unit", "integration")]
-    except Work4MeError as exc:
-        raise ConfigError("Pinned work4me.json needs explicit unit and integration argument arrays") from exc
-    return inputs["package.json"], commands
+    if "work4me.json" not in inputs:
+        assert submitted is not None
+        commands = list(submitted)
+    else:
+        request = inputs["work4me.json"]
+        if request.keys() - {"testProfile", "unit", "integration"}:
+            raise ConfigError("Unsupported fields in pinned work4me.json")
+        if request.get("testProfile") != plan.id:
+            raise ConfigError("Pinned work4me.json must select this profile and omit testEnvRef")
+        try:
+            commands = [validate_argv(request, suite) for suite in ("unit", "integration")]
+        except Work4MeError as exc:
+            raise ConfigError("Pinned work4me.json needs explicit unit and integration argument arrays") from exc
+        if submitted is not None and tuple(commands) != submitted:
+            raise ConfigError("Submitted commands differ from pinned work4me.json")
+    _check_scripts(inputs["package.json"], [*commands, *(s.argv for s in plan.setup), plan.application.argv])
 
 
 def _check_scripts(package: dict, commands: list[tuple[str, ...]]) -> None:
@@ -91,8 +110,7 @@ async def check_profile(name: str, repository: Path, commit: str | None, config:
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
             raise ConfigError("Expected a full lowercase Git commit SHA")
         await gitrepo.verify_commit(common, sha)
-        package, commands = await _inputs(common, sha, name)
-        _check_scripts(package, [*commands, *(s.argv for s in plan.setup), plan.application.argv])
+        await validate_inputs(common, sha, plan, directory=catalog.directory)
     except (Work4MeError, OSError, TimeoutError) as exc:
         raise ConfigError("Cannot resolve repository or verify the selected commit") from exc
     docker = Docker()
@@ -107,4 +125,4 @@ async def check_profile(name: str, repository: Path, commit: str | None, config:
         images[tag] = image_id
     return {"profile": name, "profileDigest": plan.snapshot()["digest"], "commit": sha, "images": images,
             "verification": plan.verification.mode, "limits": dict(plan.limits), "roles": plan.roles,
-            "executionEnabled": False}
+            "executionEnabled": enabled}

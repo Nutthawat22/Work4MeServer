@@ -1,6 +1,6 @@
 # General-purpose application-stack testing
 
-**Phases 6–8 implemented. Generic job admission and execution remain disabled.** The [order benchmark](application-stack-testing.md) demonstrated the complete workflow. The next goal is for an operator to onboard a different application by supplying configuration and tests, without editing Work4Me's Python code.
+**Phases 6–9 implemented. Configured stacks are opt-in.** The [order benchmark](application-stack-testing.md) exercises independent verification. The [external http-server run](benchmarks/http-server.md) demonstrates onboarding through configuration and project tests.
 
 ## First release decision
 
@@ -12,7 +12,7 @@ The first release excludes arbitrary Compose execution, project Docker builds, e
 
 ## What a project supplies
 
-Keep ACP version 1 and the existing submit fields. Place the following object in a project's tracked root `work4me.json` for AI-SDLC, or include the same three fields in an ACP submit request. Phase 6 validates this file with the CLI. ACP and AI-SDLC support for new profiles is planned.
+Keep ACP version 1 and the existing submit fields. Place the following object in a project's tracked root `work4me.json` for AI-SDLC, or include the same three fields in an ACP submit request. The CLI checks this file before rollout. Direct ACP requests can omit the file. If present, its profile and commands must match the request.
 
 ```json
 {
@@ -72,7 +72,7 @@ Proposed `notes-api-v1.json` for the second fixture
 
 The catalog supports `node22-npm` and optional `postgres16`. Independent verification currently recognizes only `{"mode":"independent","id":"order-retry","version":1}` with a database binding and a trusted `WORK4ME_ORDER_BENCHMARK`. Changing the verifier or its dependency manifests changes the profile digest.
 
-The store can pin a normalized definition in the admission record without changing the request fingerprint or migrating legacy rows. The runner and retry path compare it against the catalog loaded at startup. Restart to apply policy changes. Public submissions remain limited to the existing profiles until execution and evidence support are ready.
+The store can pin a normalized definition in the admission record without changing the request fingerprint or migrating legacy rows. The runner and retry path compare it against the catalog loaded at startup. Restart to apply policy changes. The OpenCode daemon accepts configured profiles when tests are enabled and the repository is authorized.
 
 ## Execution and evidence
 
@@ -130,4 +130,10 @@ A named Node TAP assertion can drive a repair after the diagnostic probe succeed
 
 Stack candidates must preserve the submitted npm test scripts and their lifecycle hooks. The Git comparison flags removed test files, fewer recognizable test cases or assertions per file, and added skip, only or todo markers. These checks are heuristic. Review still needs to assess whether the assertions test the intended behavior.
 
-**Next implementation ticket** — Phase 9 connects pinned profiles to job execution, ACP and AI-SDLC, then exercises a separate project end to end.
+## Phase 9 status
+
+The daemon validates pinned project inputs before admission. The runner passes the reauthorized plan to OpenCode. A replay of an accepted request still returns the original job even after the operator removes the profile. See the [operator setup](../README.md#run-a-configured-stack-through-acp-or-ai-sdlc).
+
+The Docker lane uses a scripted coding agent with the real daemon and ACP processes. It covers notes submission and reconnect, AI-SDLC commit and working-tree delivery, and independent order verification with both the compatibility name and a configured profile. AI-SDLC exposes the verification mode alongside the tested commit, execution ID and profile digest.
+
+The [external project acceptance test](benchmarks/http-server.md) runs separately with `./scripts/test-stack --external-live`. It delivered a change to a temporary copy of the public http-server project using live coding and review models. Both final receipts matched the delivered SHA and cleanup succeeded with zero repair turns. Phase 10 covers broader application topologies.

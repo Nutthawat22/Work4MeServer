@@ -103,19 +103,25 @@ When testing is enabled, the Node/npm path uses a root `package.json` and `packa
 
 For offline commands, a final failure is confirmed when the same suite fails twice with the same exit code and output. Different failures across clean runs require a retry. Failed checks and confirmed final-suite failures share a budget of five code repair turns per job. Each repair receives recent failures and diffs, and the next check runs the failing suite first. Work4Me stops after two turns with the same candidate and failure. Setup failures keep the candidate and budget for a retry. Read `repairRoundsUsed` in job status, the latest report in `<jobId>-attempt-<n>-checks.md`, and the job history in `<jobId>-check-history.md`. The reviewed commit stays on the branch until source repairs pass a read-only review and both final suites pass in fresh checkouts of the exact commit Work4Me delivers.
 
-### Validate a general-purpose stack profile
+### Run a configured stack through ACP or AI-SDLC
 
-Phase 6 supports read-only checks. Copy an [example profile](examples/profiles/) into an operator-controlled directory outside the project, update its repository allowlist and commit the [project inputs](docs/general-purpose-stack-support.md#phase-6-preflight) in the target repository.
+Copy an [example profile](examples/profiles/) into an operator-controlled directory outside the project, update its repository allowlist and commit the [project inputs](docs/general-purpose-stack-support.md#phase-6-preflight) in the target repository.
 
 ```sh
 WORK4ME_PROFILE_DIR=/etc/work4me/profiles uv run --locked work4me profiles check notes-api-v1 --repository /srv/work4me/notes
 ```
 
-The checker reads the checkout's HEAD by default. Use `--commit` with a full SHA to check another revision. It inspects local images without pulling them or starting containers. Generic profiles remain disabled for job submission.
+The checker reads the checkout's HEAD by default. Use `--commit` with a full SHA to check another revision. It inspects local images without pulling them or starting containers. The checker runs locally. It does not query the running daemon.
+
+To enable submissions, set `WORK4ME_PROFILE_DIR` in the OpenCode daemon configuration, keep `WORK4ME_OPENCODE_TESTS=true` and restart the daemon. The profile must allow the repository's canonical Git common directory. Keep the directory outside all of its worktrees. Leave it unset to disable configured profiles.
+
+AI-SDLC reads the profile and both commands from the root `work4me.json`. Direct ACP submissions can supply those three fields without the file. When the file exists, the submitted fields must match the pinned revision. Stack profiles reject `testEnvRef`. The daemon checks repository access and required npm scripts before queueing work. A changed or revoked profile blocks execution and retry. Submit a new request after correcting the configuration.
+
+Read `result.verificationMode` in ACP or `verification_mode` in AI-SDLC status and delivery records. In `project` mode the project's own tests define coverage. In `independent` mode a registered verifier must also pass.
 
 ### Order benchmark through ACP and AI-SDLC
 
-The opt-in `node-postgres` profile targets the [order retry API](docs/benchmarks/order-retry.md). It requires that fixture's schema, npm scripts, health endpoint and order contract. Other Node projects should keep `node-npm`.
+The opt-in `node-postgres` profile targets the [order retry API](docs/benchmarks/order-retry.md). It requires that fixture's schema, npm scripts, health endpoint and order contract. Use `node-npm` for offline checks or a configured profile for other HTTP applications.
 
 From the Work4Me checkout, start an OpenCode daemon with the trusted benchmark directory outside the submitted project. Keep the verifier, reference solution and dependency manifests under daemon operator control.
 
@@ -189,7 +195,7 @@ Settings come from `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/work4me.env` as `K
 | `WORK4ME_OPENCODE_AUTH` | Device's OpenCode `auth.json` when no Work4Me OpenCode JSON is present | Absolute path to an OpenCode credential file |
 | `WORK4ME_NODE_IMAGE` | `node:22-bookworm-slim` | Local Docker image for Node checks |
 | `WORK4ME_OPENCODE_TESTS` | `true` | Set to `false` to skip Docker checks and final tests |
-| `WORK4ME_PROFILE_DIR` | unset | Absolute directory of operator-managed JSON stack profiles for validation. |
+| `WORK4ME_PROFILE_DIR` | unset | Absolute directory of operator-managed JSON stack profiles for preflight and OpenCode jobs. |
 | `WORK4ME_ORDER_BENCHMARK` | unset | Absolute path to the trusted order benchmark. Enables `node-postgres` with testing turned on. |
 | `WORK4ME_MAX_SESSIONS` | `4` | Concurrency ceiling, recorded on each attempt |
 | `WORK4ME_FIXTURE_STEP_DELAY` | `0.05` | Seconds between fixture steps |
@@ -284,6 +290,8 @@ The internal [Node and PostgreSQL stack supervisor](docs/application-stack-testi
 The [stack repair control](docs/application-stack-testing.md#phase-4-repair-and-delivery) uses the OpenCode job runner with scripted agent responses. Run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack_repair.py` to verify setup retry, one repair, independent order checks and Git delivery on real Docker. This internal benchmark requires no model credentials.
 
 Run `./scripts/test-stack` for the Docker acceptance tests, including ACP reconnect and AI-SDLC worktree delivery with scripted agent responses. The tests require Git, Bubblewrap, local Node and PostgreSQL images, and npm registry access.
+
+Run `./scripts/test-stack --external-live` for the [external http-server project](docs/benchmarks/http-server.md). This opt-in test downloads a pinned public repository and calls the configured coding and review models, which may incur charges. It uses an isolated daemon and temporary Git repository. Only the local Node image is required for this stateless profile.
 
 To run the [live benchmark](docs/application-stack-testing.md#phase-5-public-profile-and-validation), use the following command. It calls your configured model provider and may incur charges. The test uses a temporary daemon, state directory, socket and repository.
 

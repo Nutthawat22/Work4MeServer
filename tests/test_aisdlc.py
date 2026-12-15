@@ -374,7 +374,7 @@ def test_adapter_reports_the_socket_it_uses(workdir):
 
 
 @pytest.mark.parametrize("invalid", [
-    {"testProfile": "unknown"}, {"testProfile": "node-postgres", "integration": []},
+    {"testProfile": "invalid/profile"}, {"testProfile": "fixture"}, {"testProfile": "node-postgres", "integration": []},
     {"testProfile": "node-postgres", "testEnvRef": "billing"},
 ])
 def test_invalid_profile_override_does_not_fall_back(tmp_path, invalid):

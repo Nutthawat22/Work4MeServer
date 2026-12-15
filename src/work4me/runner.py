@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
+from .catalog import Plan
 from .errors import ConfigError
 from .git_delivery import GitDeliveryError, build_candidate, publish_candidate, publish_tested
 from .model import CHECKPOINTS, DOCUMENT_PATHS, STAGES, checkpoint_index
@@ -43,6 +44,7 @@ class AttemptContext:
     def __init__(self, store: Store, claim: Claim) -> None:
         self._store = store
         self.claim = claim
+        self.plan: Plan | None = None
         self.finished = False
 
     @property
@@ -187,11 +189,12 @@ class JobRunner:
                                      retryable=True)
             if claim.profile_snapshot is not None:
                 try:
-                    self._store.catalog.recheck(claim.profile_snapshot, claim.inputs["testProfile"], claim.repository,
-                                                tests=claim.settings.get("opencodeTests", False))
+                    ctx.plan = self._store.catalog.recheck(
+                        claim.profile_snapshot, claim.inputs["testProfile"], claim.repository,
+                        tests=claim.settings.get("opencodeTests", False),
+                    )
                 except ConfigError as exc:
                     raise AttemptFailure("profile", f"{exc}. Submit a new job", retryable=False) from exc
-                raise AttemptFailure("profile", "Generic profile execution is not enabled", retryable=True)
             execution = asyncio.create_task(self._executor.run(ctx), name=f"work4me-{claim.job_id}")
             self._current = (claim.job_no, execution)
             try:

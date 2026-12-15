@@ -228,7 +228,7 @@ def test_stack_cannot_bypass_or_select_its_own_verifier(workdir, trusted, enable
                               "WORK4ME_STATE_DIR": str(workdir), "XDG_CONFIG_HOME": str(workdir / "config"),
                               "WORK4ME_OPENCODE_TESTS": str(enabled).lower()})
     executor = OpenCodeExecutor(replace(settings, order_benchmark=BENCHMARK if trusted else None))
-    ctx = SimpleNamespace(claim=SimpleNamespace(inputs={"testProfile": "node-postgres", "testEnvRef": ref}))
+    ctx = SimpleNamespace(plan=None, claim=SimpleNamespace(inputs={"testProfile": "node-postgres", "testEnvRef": ref}))
     with pytest.raises(AttemptFailure) as error:
         asyncio.run(executor.run(ctx))
     assert error.value.kind == "setup" and not error.value.retryable

@@ -10,7 +10,7 @@ from work4me.cli import main
 from work4me.config import load_settings
 from work4me.errors import ConfigError, NOT_RETRYABLE, Work4MeError
 from work4me.protocol import parse_request, submit_fingerprint
-from work4me.runner import JobRunner
+from work4me.runner import AttemptFailure, JobRunner
 from work4me.service import ChangeNotifier, JobService
 from work4me.stack import Docker, StackError
 from work4me.store import Store
@@ -109,14 +109,17 @@ def test_loader_rejects_untrusted_sources(profiles, repo):
 def test_pinned_job_reopen_and_replay(profiles, repo, workdir, change):
     db = workdir / "jobs.db"
     common = str(repo.path / ".git")
+    (repo.path / "package.json").write_text(json.dumps({"scripts": {"db:init": "init", "serve": "serve"}}))
+    (repo.path / "package-lock.json").write_text('{"lockfileVersion": 3}')
+    git("add", ".", cwd=repo.path)
+    git("commit", "-qm", "project inputs", cwd=repo.path)
+    repo.sha = git("rev-parse", "HEAD", cwd=repo.path)
     req = parse_request(submit_request(repo, "submit", testProfile=NAME, testEnvRef=None))
     original = load_catalog(profiles)
     store = Store(db, catalog=original)
     service = JobService(store, ChangeNotifier(), SETTINGS)
-    with pytest.raises(Work4MeError, match="validation-only"):
-        asyncio.run(service.submit(req))
-    assert store.lookup_request("submit") is None
-    ack = store.create_job(req, common, submit_fingerprint(req, common), SETTINGS)
+    ack = asyncio.run(service.submit(req))
+    assert not ack["duplicate"]
     store.close()
     path = profiles / f"{NAME}.json"
     data = json.loads(path.read_text())
@@ -132,10 +135,15 @@ def test_pinned_job_reopen_and_replay(profiles, repo, workdir, change):
     assert asyncio.run(service.submit(req)) == {**ack, "duplicate": True}
     claim = store.claim_next(settings)
     assert claim.profile_snapshot == original.resolve(NAME, common, tests=True).snapshot()
-    asyncio.run(JobRunner(store, object(), settings)._run_attempt(claim))
+    class Executor:
+        async def run(self, ctx):
+            assert ctx.plan.snapshot() == claim.profile_snapshot
+            raise AttemptFailure("executed", "Reached executor", retryable=True)
+
+    asyncio.run(JobRunner(store, Executor(), settings)._run_attempt(claim))
     error = store.snapshot(claim.job_no)["error"]
     assert store.snapshot(claim.job_no)["retryable"] == (change == "unchanged")
-    assert error["kind"] == "profile"
+    assert error["kind"] == ("executed" if change == "unchanged" else "profile")
     store.close()
 
 
@@ -192,7 +200,7 @@ def test_check_linked_checkout(profiles, repo, workdir, monkeypatch, capsys):
     assert "private-script" not in output
     report = json.loads(output)
     assert report["commit"] == git("rev-parse", "HEAD", cwd=tree)
-    assert report["executionEnabled"] is False
+    assert report["executionEnabled"] is True
     assert calls == ["node:22-bookworm-slim", "postgres:16-alpine"]
     assert main([*args, "--commit", repo.sha]) == 2
     assert "package.json" in capsys.readouterr().err
@@ -216,3 +224,52 @@ def test_daemon_loads_only_operator_profiles(profiles, workdir):
     (profiles / "invalid.json").write_text("{}")
     with pytest.raises(ConfigError, match="WORK4ME_PROFILE_DIR"):
         load_settings(env)
+
+
+@pytest.mark.parametrize("reason", ["disabled", "runner", "denied", "environment", "script", "command", "profile"])
+def test_stack_admission_rejects_unusable_inputs_before_enqueue(profiles, repo, workdir, reason):
+    settings = dict(SETTINGS)
+    if reason == "disabled":
+        settings["opencodeTests"] = False
+    if reason == "runner":
+        settings["runner"] = "fixture"
+    if reason == "denied":
+        (profiles / f"{NAME}.json").write_text(json.dumps(example()))
+    scripts = dict.fromkeys(["db:init", "serve", "test", "test:http"], "node check.js")
+    if reason == "script":
+        del scripts["serve"]
+    checks = {"testProfile": NAME, "unit": ["npm", "test"], "integration": ["npm", "run", "test:http"]}
+    (repo.path / "package.json").write_text(json.dumps({"scripts": scripts}))
+    (repo.path / "package-lock.json").write_text('{"lockfileVersion": 3}')
+    (repo.path / "work4me.json").write_text(json.dumps(checks))
+    git("add", ".", cwd=repo.path)
+    git("commit", "-qm", "inputs", cwd=repo.path)
+    repo.sha = git("rev-parse", "HEAD", cwd=repo.path)
+    if reason == "command":
+        checks["integration"] = ["true"]
+    if reason == "profile":
+        checks["testProfile"] = "missing-profile"
+    req = parse_request(submit_request(repo, "reject", testEnvRef="billing" if reason == "environment" else None,
+                                       **checks))
+    store = Store(workdir / "admission.db", catalog=load_catalog(profiles))
+    try:
+        with pytest.raises(Work4MeError) as exc:
+            asyncio.run(JobService(store, ChangeNotifier(), settings).submit(req))
+        assert exc.value.code == "invalid_request"
+        assert store.lookup_request("reject") is None and store.claim_next(settings) is None
+    finally:
+        store.close()
+
+
+def test_profile_directory_in_linked_checkout_is_rejected(profiles, repo, workdir):
+    linked = workdir / "linked"
+    git("worktree", "add", "--detach", str(linked), cwd=repo.path)
+    directory = profiles.rename(linked / "profiles")
+    store = Store(workdir / "linked.db", catalog=load_catalog(directory))
+    req = parse_request(submit_request(repo, "linked", testProfile=NAME, testEnvRef=None))
+    try:
+        with pytest.raises(Work4MeError, match="outside authorized checkouts"):
+            asyncio.run(JobService(store, ChangeNotifier(), SETTINGS).submit(req))
+        assert store.lookup_request("linked") is None
+    finally:
+        store.close()

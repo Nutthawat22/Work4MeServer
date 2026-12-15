@@ -33,6 +33,7 @@ from typing import Any
 
 from . import client
 from .acp import INVALID_PARAMS, INVALID_RPC_REQUEST, RESOURCE_NOT_FOUND, AcpBridge, StdinLines, _Session
+from .catalog import RESERVED, ROLE_NAME
 from .errors import INTERNAL_ERROR, Work4MeError
 from .model import DOCUMENT_PATHS, PROTOCOL_VERSION, utc_now
 
@@ -114,7 +115,8 @@ def discover_checks(project: Path, revision: str | None = None) -> Checks:
         if not isinstance(data, dict) or not _argv_list(data.get("unit")) or not _argv_list(data.get("integration")):
             raise Refusal(f"{CHECKS_FILE} must be a JSON object with non-empty unit and integration string arrays")
         profile = data.get("testProfile", TEST_PROFILE)
-        if profile not in (TEST_PROFILE, "node-postgres"):
+        if (not isinstance(profile, str) or not ROLE_NAME.fullmatch(profile)
+                or profile in RESERVED - {TEST_PROFILE, "node-postgres"}):
             raise Refusal(f"Unsupported testProfile in {CHECKS_FILE}")
         if data.get("testEnvRef") is not None:
             raise Refusal(f"{CHECKS_FILE} cannot select a daemon test environment")
@@ -496,12 +498,14 @@ class AiSdlcBridge(AcpBridge):
         candidate = result.get("commit")
         if not result.get("gitDelivered") or not isinstance(candidate, str):
             raise Refusal(f"Work4Me job {job.job_id} finished without a Git delivery; is the daemon a fixture?")
-        if config.checks.profile == "node-postgres":
+        if config.checks.profile != TEST_PROFILE:
             if (result.get("testProfile") != config.checks.profile or result.get("fixture") is not False
                     or result.get("testedCommit") != candidate or not result.get("testExecutionId")
                     or not result.get("profileDigest") or result.get("unit") != "passed"
-                    or result.get("integration") != "passed"):
-                raise Refusal("Missing verified node-postgres delivery evidence")
+                    or result.get("integration") != "passed"
+                    or result.get("verificationMode") not in ("project", "independent")
+                    or (config.checks.profile == "node-postgres" and result["verificationMode"] != "independent")):
+                raise Refusal(f"Missing verified {config.checks.profile} delivery evidence")
         self._update(job, phase="deliver", message="Delivering the tested commit into the worktree")
         title = task_title(spec, text)
         prefix = f"{config.commit_prefix} " if config.commit_prefix else ""
@@ -517,7 +521,7 @@ class AiSdlcBridge(AcpBridge):
                      message=f"Delivered Work4Me job {job.job_id} at {delivery['head']}",
                      implementation_result_path=str(path), delivery=delivery, tasks=record["tasks"],
                      tested_commit=candidate, test_execution_id=result.get("testExecutionId"),
-                     profile_digest=result.get("profileDigest"),
+                     profile_digest=result.get("profileDigest"), verification_mode=result.get("verificationMode"),
                      ac_coverage=record["ac_coverage"], unit_tests=None, **review,
                      review_verdict=result.get("reviewVerdict"), review_file=result.get("reviewFile"))
         self._say(session, f"Delivered Work4Me job {job.job_id}: {delivery['mode']} at {delivery['head']}")
@@ -575,6 +579,7 @@ class AiSdlcBridge(AcpBridge):
             "outcome": "passed", "base_commit": base.head, "reviewed_commit": result.get("reviewedCommit"),
             "tested_commit": candidate, "work4me_branch": result.get("branch"),
             "test_execution_id": result.get("testExecutionId"), "profile_digest": result.get("profileDigest"),
+            "verification_mode": result.get("verificationMode"),
             "review_verdict": result.get("reviewVerdict"), "review_file": result.get("reviewFile"),
             "delivered_head": delivery["head"], "delivery": delivery, "tasks": [task],
             "ac_coverage": [{"ac_id": c, "tasks": [TASK_ID], "files": files} for c in criteria],

@@ -108,10 +108,11 @@ class Catalog:
             raise ConfigError("Repository is not authorized for this profile")
         return definition.plan
 
-    def recheck(self, pinned: dict, name: str, repository: str, *, tests: bool) -> None:
+    def recheck(self, pinned: dict, name: str, repository: str, *, tests: bool) -> Plan:
         current = self.resolve(name, repository, tests=tests)
         if current.snapshot() != pinned:
             raise ConfigError("Stack profile changed since admission")
+        return current
 
 
 def unique_fields(pairs):

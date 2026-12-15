@@ -679,7 +679,7 @@ class OpenCodeExecutor:
     async def run(self, ctx: AttemptContext) -> None:
         profile = ctx.claim.inputs["testProfile"]
         ref = ctx.claim.inputs.get("testEnvRef")
-        plan = self._verifiers.legacy_plan(profile, self._image)
+        plan = ctx.plan or self._verifiers.legacy_plan(profile, self._image)
         if plan is not None:
             if self._test_bypass or ref is not None:
                 raise AttemptFailure("setup", "Stack profiles require testing and their own environment",
