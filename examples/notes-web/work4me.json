@@ -1,0 +1,5 @@
+{
+  "testProfile": "notes-web-v1",
+  "unit": ["npm", "test"],
+  "integration": ["node", "--test", "web.test.js"]
+}

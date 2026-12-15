@@ -69,7 +69,7 @@ async def validate_inputs(common: str, sha: str, plan: Plan,
             raise ConfigError("Pinned work4me.json needs explicit unit and integration argument arrays") from exc
         if submitted is not None and tuple(commands) != submitted:
             raise ConfigError("Submitted commands differ from pinned work4me.json")
-    _check_scripts(inputs["package.json"], [*commands, *(s.argv for s in plan.setup), plan.application.argv])
+    _check_scripts(inputs["package.json"], [*commands, *(s.argv for s in (*plan.setup, *plan.applications))])
 
 
 def _check_scripts(package: dict, commands: list[tuple[str, ...]]) -> None:
@@ -115,7 +115,9 @@ async def check_profile(name: str, repository: Path, commit: str | None, config:
         raise ConfigError("Cannot resolve repository or verify the selected commit") from exc
     docker = Docker()
     images = {}
-    for tag in [plan.image] + ([plan.service.image] if plan.service else []):
+    for tag in (plan.image, plan.service.image if plan.service else None, plan.browser_image):
+        if tag is None:
+            continue
         try:
             image_id = await docker.call("image", "inspect", "--format", "{{.Id}}", "--", tag)
         except StackError:

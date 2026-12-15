@@ -20,11 +20,16 @@ class Verifier(Protocol):
 class StackPolicy:
     plan: Plan
     criteria: tuple[str, ...]
+    browser: str | None = None
+
+    def __post_init__(self) -> None:
+        if bool(self.plan.browser_image) != bool(self.browser):
+            raise ValueError("Browser evidence requires a matching resolved image")
 
     @property
     def roles(self) -> tuple[str, ...]:
         # Long-running services and the application have no successful exit step.
-        return tuple(x.id for x in self.plan.setup) + ("probe", "client") + (
+        return tuple(x.id for x in self.plan.setup) + self.plan.probes + ("client",) + (
             ("verify", "probe2", "recheck") if self.plan.verification.mode == "independent" else ()
         )
 
@@ -33,6 +38,7 @@ class StackPolicy:
         return {
             "version": 1, "profile": self.plan.id, "planDigest": self.plan.snapshot()["digest"],
             "mode": verification.mode, "node": node, "postgres": postgres,
+            **({"browser": "chromium", "browserImage": self.browser} if self.browser else {}),
             "verifier": verification.digest, "verifierId": verification.id,
             "verifierVersion": verification.version, "cleanup": "verified",
         }

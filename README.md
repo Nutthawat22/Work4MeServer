@@ -119,6 +119,8 @@ AI-SDLC reads the profile and both commands from the root `work4me.json`. Direct
 
 Read `result.verificationMode` in ACP or `verification_mode` in AI-SDLC status and delivery records. In `project` mode the project's own tests define coverage. In `independent` mode a registered verifier must also pass.
 
+For a frontend and API, see [multiple HTTP applications](docs/general-purpose-stack-support.md#multiple-http-applications). The [notes web example](examples/profiles/notes-web-v1.json) starts PostgreSQL, prepares the schema, waits for the API and then starts the frontend. The project checks the form over HTTP. The [Chromium example](docs/general-purpose-stack-support.md#run-the-browser-example) fills it in a browser and verifies persistence after reload.
+
 ### Order benchmark through ACP and AI-SDLC
 
 The opt-in `node-postgres` profile targets the [order retry API](docs/benchmarks/order-retry.md). It requires that fixture's schema, npm scripts, health endpoint and order contract. Use `node-npm` for offline checks or a configured profile for other HTTP applications.
@@ -290,6 +292,8 @@ The internal [Node and PostgreSQL stack supervisor](docs/application-stack-testi
 The [stack repair control](docs/application-stack-testing.md#phase-4-repair-and-delivery) uses the OpenCode job runner with scripted agent responses. Run `WORK4ME_DOCKER_TEST=1 uv run --locked pytest -q tests/test_stack_repair.py` to verify setup retry, one repair, independent order checks and Git delivery on real Docker. This internal benchmark requires no model credentials.
 
 Run `./scripts/test-stack` for the Docker acceptance tests, including ACP reconnect and AI-SDLC worktree delivery with scripted agent responses. The tests require Git, Bubblewrap, local Node and PostgreSQL images, and npm registry access.
+
+For [browser acceptance](docs/general-purpose-stack-support.md#run-the-browser-example), build the operator image with `docker build -t work4me/chromium:node22-bookworm-v1 docker/browser` and run `./scripts/test-stack --browser`. This exercises real Chromium with a scripted coding agent.
 
 Run `./scripts/test-stack --external-live` for the [external http-server project](docs/benchmarks/http-server.md). This opt-in test downloads a pinned public repository and calls the configured coding and review models, which may incur charges. It uses an isolated daemon and temporary Git repository. Only the local Node image is required for this stateless profile.
 

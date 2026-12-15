@@ -30,7 +30,11 @@ class ResolvedProfile:
     @property
     def digest(self) -> str:
         values = asdict(self)
-        if self.postgres is None and self.policy is None:
+        if self.policy:
+            values["policy"]["plan"] = self.policy.plan.serialized()
+            if self.policy.browser is None:
+                del values["policy"]["browser"]
+        elif self.postgres is None:
             # Preserve the existing node-npm digest across upgrades.
             del values["postgres"], values["policy"]
         settings = json.dumps(values, sort_keys=True, separators=(",", ":"))

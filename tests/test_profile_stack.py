@@ -1,4 +1,4 @@
-"""Phase 7: the supervisor runs resolved plans and recovers from persisted ownership alone."""
+"""Plan-driven stacks, browser clients, delivery gates and ownership recovery."""
 
 import asyncio
 import json
@@ -32,6 +32,7 @@ def plan(name):
 
 NOTES_PLAN = plan("notes-api-v1")
 STATELESS_PLAN = plan("stateless-v1")
+WEB_PLAN = plan("notes-web-v1")
 
 
 def create_job(store, repo, settings, integration=("npm", "run", "test:http")):
@@ -94,6 +95,9 @@ class Recorder(Docker):
 
 
 def env_of(run_args):
+    # The probe itself invokes node -e after the Docker options.
+    if "--entrypoint" in run_args:
+        run_args = run_args[:run_args.index("--entrypoint")]
     values = [run_args[i + 1] for i, arg in enumerate(run_args) if arg == "-e"]
     return dict(value.split("=", 1) for value in values)
 
@@ -149,7 +153,8 @@ def test_plan_guards(context, tmp_path):
         asyncio.run(stack.run(uuid4().hex, tmp_path, hook))
 
 
-def test_cleanup_order_is_journaled_before_creation(context, tmp_path):
+@pytest.mark.parametrize("active", [NOTES_PLAN, WEB_PLAN])
+def test_cleanup_order_is_journaled_before_creation(context, tmp_path, active):
     seen = []
 
     class Snapshot(Recorder):
@@ -158,18 +163,21 @@ def test_cleanup_order_is_journaled_before_creation(context, tmp_path):
                 seen.append(context._store.pending_stack_records())
             return await super().call(*args, **kwargs)
 
-    asyncio.run(ProfileStack(context, StackImages("node", "pg"), Snapshot(), plan=NOTES_PLAN)
+    asyncio.run(ProfileStack(context, StackImages("node", "pg"), Snapshot(), plan=active)
                 .run(uuid4().hex, tmp_path))
     (engine, order), = seen[0].values()
-    assert engine == "engine" and order == list(NOTES_PLAN.roles[::-1])
+    assert engine == "engine" and order == list(active.roles[::-1])
 
 
-def test_recovery_uses_persisted_order_without_profile(context):
-    token = context.begin_stack(uuid4().hex, "engine", NOTES_PLAN.roles[::-1])
+@pytest.mark.parametrize("active", [NOTES_PLAN, WEB_PLAN])
+def test_recovery_uses_persisted_order_without_profile(context, active):
+    token = context.begin_stack(uuid4().hex, "engine", active.roles[::-1])
     docker = Recorder()
     prefix = f"w4m-{token}"
     docker.created = {prefix: "f" * 64, f"{prefix}-db": "1" * 64, f"{prefix}-schema": "2" * 64,
                       f"{prefix}-backend": "3" * 64, "w4m-unrelated-db": "4" * 64}
+    if active is WEB_PLAN:
+        docker.created.update({f"{prefix}-web": "5" * 64, f"{prefix}-probe-1": "6" * 64})
     # The legacy role list cannot name a profile's setup role, so it must refuse.
     with pytest.raises(StackError, match="Ambiguous"):
         from work4me.stack import cleanup
@@ -535,3 +543,248 @@ def test_stateless_final_gate_binds_project_checks(context, change, monkeypatch)
         evidence[change] = "independent"
     with pytest.raises(AttemptFailure, match="mismatched"):
         require_final_receipts(context, run, "candidate", profile)
+
+
+def test_multi_app_startup_bindings_and_diagnostics(context, tmp_path):
+    from work4me.stack_evidence import StackPolicy
+
+    docker = Recorder(fail_role="client")
+    stack = ProfileStack(context, StackImages("node", "pg"), docker, plan=WEB_PLAN)
+    steps = asyncio.run(stack.run(uuid4().hex, tmp_path))
+    assert WEB_PLAN.roles == ("db", "schema", "backend", "probe-1", "web", "probe", "client",
+                              "diagnose-1", "diagnose")
+    assert [args[args.index("--name") + 1].removeprefix(stack.network + "-")
+            for args in docker.runs] == list(WEB_PLAN.roles)
+    assert not any("-p" in args or "--publish" in args for args in docker.runs)
+    environments = [env_of(args) for args in docker.runs]
+    for env in environments[1:]:
+        assert env.pop("HOME") == "/tmp"
+    _, _, backend, first, web, second, client, again, last = environments
+    assert backend["PORT"] == "8080" and "DATABASE_URL" in backend
+    assert web == {"PORT": "9000", "WORK4ME_BACKEND_URL": "http://backend:8080"}
+    assert first == again == {"BASE_URL": "http://backend:8080", "READY_PATH": "/readyz", "READY_STATUS": "200"}
+    assert second == last == {"BASE_URL": "http://web:9000", "READY_PATH": "/health", "READY_STATUS": "204"}
+    assert client == {"BASE_URL": "http://web:9000"}
+    assert [s.role for s in steps] == ["schema", "probe-1", "probe", "client", "diagnose-1", "diagnose"]
+    assert StackPolicy(WEB_PLAN, ()).roles == ("schema", "probe-1", "probe", "client")
+    assert not docker.created and not context.pending_stacks()
+
+
+@pytest.fixture
+def notes_web(context, notes_app, tmp_path):
+    source = shutil.copytree(notes_app, tmp_path / "site", symlinks=True)
+    shutil.copytree(ROOT / "examples" / "notes-web", source, dirs_exist_ok=True)
+    context.claim.inputs.update(json.loads((source / "work4me.json").read_text()))
+    return source
+
+
+@real
+@pytest.mark.parametrize("broken", [None, "backend", "web"])
+def test_notes_web_stack(context, notes_web, broken):
+    from dataclasses import replace
+
+    apps = tuple(replace(app, path="/missing") if app.id == broken else app for app in WEB_PLAN.applications)
+    active = replace(WEB_PLAN, applications=apps, limits=tuple({**dict(WEB_PLAN.limits), "readySeconds": 5}.items()))
+
+    async def run():
+        docker = Docker()
+        stack = ProfileStack(context, await StackImages.for_plan(docker, active), docker, plan=active)
+        if broken:
+            with pytest.raises(AttemptFailure) as failure:
+                await stack.run(uuid4().hex, notes_web)
+            assert failure.value.kind == "setup" and failure.value.retryable
+            assert failure.value.details["application"] == broken
+            assert failure.value.details["phase"] == ("probe-1" if broken == "backend" else "probe")
+            assert "client" not in stack.ids
+            if broken == "backend":
+                assert "web" not in stack.ids
+        else:
+            steps = await stack.run(uuid4().hex, notes_web)
+            assert [(s.role, s.exit_code) for s in steps] == [
+                ("schema", 0), ("probe-1", 0), ("probe", 0), ("client", 0)], steps
+        await assert_clean(docker, stack)
+
+    asyncio.run(run())
+
+
+@real
+def test_web_assertion_requires_two_healthy_apps(context, notes_web):
+    from work4me.profiles import SuiteRun
+    from work4me.stack_suites import StackExecutor
+
+    web = notes_web / "web.js"
+    web.write_text(web.read_text().replace("escapeText(text) + '</article>", "'wrong' + '</article>"))
+
+    async def run():
+        docker = Docker()
+        images = await StackImages.for_plan(docker, WEB_PLAN)
+        executor = StackExecutor(context, images, docker, None, WEB_PLAN)
+        failed = await executor.execute(SuiteRun("staged", "tree"), "integration", notes_web, notes_web)
+        assert failed.failure_id == "assertion:client:save a note through the web application and read it again"
+        assert [(s["role"], s["exitCode"]) for s in failed.stack["steps"]] == [
+            ("schema", 0), ("probe-1", 0), ("probe", 0), ("client", 1), ("diagnose-1", 0), ("diagnose", 0)]
+        assert failed.stack["cleanup"] == "verified" and not context.pending_stacks()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["missing", "reordered", "failed"])
+def test_final_gate_requires_backend_readiness(context, monkeypatch, change):
+    from work4me.profiles import ResolvedProfile, SuiteReceipt, SuiteRun, require_final_receipts
+    from work4me.stack_evidence import StackPolicy
+
+    inputs = context.claim.inputs
+    inputs.update(json.loads((ROOT / "examples" / "notes-web" / "work4me.json").read_text()))
+    policy = StackPolicy(WEB_PLAN, ())
+    profile = ResolvedProfile(WEB_PLAN.id, "node", None, "pg", policy)
+    run = SuiteRun("final", "candidate")
+    records = [SuiteReceipt(run, profile, suite, tuple(inputs[suite]), "now", 100, 0, "").record()
+               for suite in ("unit", "integration")]
+    steps = [{"role": role, "exitCode": 0, "elapsedMs": 1} for role in ("schema", "probe-1", "probe", "client")]
+    records[1]["stack"] = {**policy.header("node", "pg"), "passed": [], "steps": steps}
+    monkeypatch.setattr(context, "suite_receipts", lambda key: records)
+    require_final_receipts(context, run, "candidate", profile)
+    if change == "missing":
+        del steps[1]
+    elif change == "reordered":
+        steps[1], steps[2] = steps[2], steps[1]
+    else:
+        steps[1]["exitCode"] = 1
+    with pytest.raises(AttemptFailure, match="mismatched"):
+        require_final_receipts(context, run, "candidate", profile)
+
+
+BROWSER_PLAN = plan("notes-browser-v1")
+
+
+def test_browser_image_and_isolation(context, tmp_path):
+    from work4me.stack_evidence import StackPolicy
+
+    docker = Recorder()
+    images = StackImages("node", "pg", "chromium-id")
+    stack = ProfileStack(context, images, docker, plan=BROWSER_PLAN)
+    asyncio.run(stack.run(uuid4().hex, tmp_path))
+    *services, client = docker.runs
+    assert client[client.index("--entrypoint") + 2] == images.browser
+    assert all(images.browser not in args for args in services)
+    assert client[client.index("--network") + 1] == stack.network
+    assert client[client.index("--cap-drop") + 1] == "ALL"
+    assert client[client.index("--mount") + 1].endswith("dst=/input,readonly")
+    assert "--read-only" in client and "--ipc" not in client and "--privileged" not in client
+    assert env_of(client) == {"HOME": "/tmp", "BASE_URL": "http://web:9000"}
+    assert not docker.created and not context.pending_stacks()
+    with pytest.raises(ValueError, match="Browser"):
+        ProfileStack(context, StackImages("node", "pg"), docker, plan=BROWSER_PLAN)
+    with pytest.raises(ValueError, match="Browser"):
+        StackPolicy(BROWSER_PLAN, ())
+
+
+def test_browser_artifacts_are_redacted_and_bounded(context, tmp_path):
+    class Noisy(Recorder):
+        async def call(self, *args, **kwargs):
+            if args[0] == "logs":
+                return "☂" * 5000 + stack._admin + stack._reader + stack._app
+            return await super().call(*args, **kwargs)
+
+    stack = ProfileStack(context, StackImages("node", "pg", "browser"), Noisy(fail_role="client"),
+                         plan=BROWSER_PLAN)
+    asyncio.run(stack.run(uuid4().hex, tmp_path))
+    assert set(stack.failure_logs) == {"client", "web", "backend"}
+    for log in stack.failure_logs.values():
+        assert len(log.encode()) <= 2048 and log.endswith("[redacted]" * 3)
+        assert all(password not in log for password in (stack._admin, stack._reader, stack._app))
+
+
+def test_browser_image_is_bound_to_final_evidence():
+    from work4me.profiles import ResolvedProfile
+    from work4me.stack_evidence import StackPolicy
+
+    policy = StackPolicy(BROWSER_PLAN, (), "browser-id")
+    other = StackPolicy(BROWSER_PLAN, (), "changed")
+    assert (ResolvedProfile(BROWSER_PLAN.id, "node", None, "pg", policy).digest
+            != ResolvedProfile(BROWSER_PLAN.id, "node", None, "pg", other).digest)
+    evidence = {**policy.header("node", "pg"), "passed": [],
+                "steps": [{"role": role, "exitCode": 0, "elapsedMs": 1} for role in policy.roles]}
+    assert policy.accepts(evidence, "node", "pg")
+    assert not other.accepts(evidence, "node", "pg")
+    del evidence["browserImage"]
+    assert not policy.accepts(evidence, "node", "pg")
+
+
+@pytest.fixture(scope="module")
+def browser_source(tmp_path_factory):
+    source = shutil.copytree(NOTES, tmp_path_factory.mktemp("browser") / "app",
+                             ignore=shutil.ignore_patterns("node_modules"))
+    for name in ("notes-web", "notes-browser"):
+        shutil.copytree(ROOT / "examples" / name, source, dirs_exist_ok=True)
+    subprocess.run(["docker", "run", "--rm", "--pull", "never", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "-e", "HOME=/tmp", "-v", f"{source}:/app", "-w", "/app", BROWSER_PLAN.image,
+                    "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], timeout=150, check=True)
+    return source
+
+
+@pytest.mark.skipif(os.getenv("WORK4ME_BROWSER_TEST") != "1", reason="requires the Chromium client image")
+@pytest.mark.parametrize("broken", [None, "api", "ui", "reload"])
+def test_browser_create_and_reload(context, tmp_path, browser_source, broken):
+    from work4me.profiles import SuiteRun, require_final_receipts
+    from work4me.stack_suites import StackExecutor
+
+    source = shutil.copytree(browser_source, tmp_path / "project", ignore=shutil.ignore_patterns("node_modules"))
+    context.claim.inputs.update(json.loads((source / "work4me.json").read_text()))
+    if broken == "api":
+        server = source / "server.js"
+        server.write_text(server.read_text().replace("return send(201, rows[0]);", "return send(500, {});"))
+    elif broken == "reload":
+        # The first read works but consumes the row. Only a second navigation exposes this bug.
+        server = source / "server.js"
+        server.write_text(server.read_text().replace("SELECT id, text FROM notes WHERE id = $1",
+                                                    "DELETE FROM notes WHERE id = $1 RETURNING id, text"))
+    elif broken == "ui":
+        page = source / "web.js"
+        page.write_text(page.read_text().replace("Save note", "Wrong label"))
+
+    async def offline(workspace, image, network, *command, environment=None):
+        return 0, await docker.call("run", "--rm", "--network", network, "-v", f"{workspace}:/app",
+                                    "-w", "/app", image, *command, timeout=30)
+
+    class ObservedDocker(Docker):
+        async def call(self, *args, **kwargs):
+            result = await super().call(*args, **kwargs)
+            if args[0] == "run" and "--name" in args:
+                config = json.loads(await super().call("inspect", result))[0]
+                host = config["HostConfig"]
+                assert not host["PortBindings"] and not host["PublishAllPorts"]
+                assert await super().call("network", "inspect", "-f", "{{.Internal}}", host["NetworkMode"]) == "true"
+                if config["Name"].endswith("-client"):
+                    assert host["ReadonlyRootfs"] and not host["Privileged"] and host["IpcMode"] != "host"
+                    assert all(m["Destination"] != "/var/run/docker.sock" for m in config["Mounts"])
+                    assert not any(v.startswith("DATABASE_URL=") for v in config["Config"]["Env"])
+            return result
+
+    docker = ObservedDocker()
+
+    async def run():
+        images = await StackImages.for_plan(docker, BROWSER_PLAN)
+        executor = StackExecutor(context, images, docker, offline, BROWSER_PLAN)
+        final = SuiteRun("final", "candidate")
+        if not broken:
+            unit = shutil.copytree(source, tmp_path / "unit")
+            await executor.execute(final, "unit", unit, browser_source)
+        receipt = await executor.execute(final, "integration", source, browser_source)
+        evidence = receipt.stack
+        assert evidence["browserImage"] == images.browser and evidence["cleanup"] == "verified"
+        assert not context.pending_stacks()
+        assert final.execution_id not in await docker.call("ps", "-a", "--format", "{{.Names}}")
+        assert final.execution_id not in await docker.call("network", "ls", "--format", "{{.Name}}")
+        if broken:
+            assert receipt.exit_code == 1 and receipt.failure_id == "assertion:client:a saved note survives a browser reload"
+            expected = {"api": "save", "ui": "fill", "reload": "reload"}[broken]
+            assert f'"stage":"{expected}"' in evidence["failureLogs"]["client"]
+            assert [s["role"] for s in evidence["steps"][-2:]] == ["diagnose-1", "diagnose"]
+            with pytest.raises(AttemptFailure):
+                require_final_receipts(context, final, "candidate", executor.profile)
+        else:
+            assert receipt.exit_code == 0 and "failureLogs" not in evidence
+            require_final_receipts(context, final, "candidate", executor.profile)
+
+    asyncio.run(run())

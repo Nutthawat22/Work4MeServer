@@ -13,6 +13,7 @@ from .errors import ConfigError, Work4MeError
 from .protocol import canonical_json, validate_argv
 
 RUNTIMES = {"node22-npm": "node:22-bookworm-slim"}
+BROWSER_IMAGE = "work4me/chromium:node22-bookworm-v1"
 SERVICES = {"postgres16": "postgres:16-alpine"}
 LIMITS = {"readySeconds": 30, "setupSeconds": 60, "suiteSeconds": 230, "totalSeconds": 450}
 RESERVED = {"node-npm", "node-postgres", "fixture", "git-fixture"}
@@ -42,6 +43,11 @@ class Application(Command):
     port: int
     path: str
     status: int
+    depends_on: tuple[str, ...] = ()
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.id}:{self.port}"
 
 
 @dataclass(frozen=True)
@@ -60,25 +66,51 @@ class Plan:
     image: str
     service: Database | None
     setup: tuple[Command, ...]
-    application: Application
+    applications: tuple[Application, ...]
     verification: Verification
     limits: tuple[tuple[str, int], ...]
+    browser_image: str | None = None
+
+    @property
+    def application(self) -> Application:
+        """The client target is the root of the graph, started last."""
+        return self.applications[-1]
+
+    @property
+    def probes(self) -> tuple[str, ...]:
+        return tuple(f"probe-{i}" for i in range(1, len(self.applications))) + ("probe",)
+
+    @property
+    def diagnostics(self) -> tuple[str, ...]:
+        return tuple(f"diagnose-{i}" for i in range(1, len(self.applications))) + ("diagnose",)
 
     @property
     def roles(self) -> tuple[str, ...]:
         roles = [self.service.id] if self.service else []
         roles.extend(command.id for command in self.setup)
-        roles.extend((self.application.id, "probe", "client"))
+        for app, probe in zip(self.applications, self.probes, strict=True):
+            roles.extend((app.id, probe))
+        roles.append("client")
         if self.verification.mode == "independent":
             roles.extend(("verify", "probe2", "recheck"))
         # The supervisor may probe again after a failed check to separate outages from assertions.
-        roles.append("diagnose")
+        roles.extend(self.diagnostics)
         return tuple(roles)
+
+    def serialized(self) -> dict[str, Any]:
+        data = asdict(self)
+        if self.browser_image is None:
+            del data["browser_image"]
+        if len(self.applications) == 1:
+            # Preserve pinned definitions and receipt digests from single-app releases.
+            data["application"] = data.pop("applications")[0]
+            del data["application"]["depends_on"]
+        return data
 
     def snapshot(self) -> dict[str, Any]:
         # Only the authorized execution contract is pinned. An unrelated ACL edit
         # must not invalidate jobs that remain authorized.
-        data = asdict(self)
+        data = self.serialized()
         data.update(limits=dict(self.limits), roles=self.roles, cleanupOrder=self.roles[::-1])
         encoded = canonical_json(data)
         return {"definition": json.loads(encoded), "digest": hashlib.sha256(encoded).hexdigest()}
@@ -162,6 +194,52 @@ def verifier_digest(script: Path, manifests: Path) -> str:
     return digest.hexdigest()
 
 
+def _applications(items: Any, db: Database | None, target: str) -> tuple[Application, ...]:
+    if not isinstance(items, list) or not 1 <= len(items) <= 4:
+        raise ConfigError("Expected one to four HTTP applications")
+    apps = {}
+    for item in items:
+        app = _object(item, "application", "id argv port ready", "database dependsOn")
+        command = _command(app, db)
+        if command.id in apps:
+            raise ConfigError("Duplicate application ID")
+        probe = _object(app["ready"], "readiness", "httpPath status")
+        path = probe["httpPath"]
+        if (not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", path)
+                or "//" in path or any(part in (".", "..") for part in path.split("/"))):
+            raise ConfigError("Expected a local HTTP readiness path")
+        dependencies = app.get("dependsOn", [])
+        if not isinstance(dependencies, list):
+            raise ConfigError("dependsOn must be an array of application IDs")
+        ids = tuple(sorted(_name(dep, "application dependency") for dep in dependencies))
+        if len(ids) != len(set(ids)):
+            raise ConfigError("Duplicate application dependency")
+        apps[command.id] = Application(command.id, command.argv, command.database,
+                                       _number(app["port"], "port", 65535), path,
+                                       _number(probe["status"], "status", 299, 200), ids)
+
+    ordered: dict[str, Application] = {}
+    visiting: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in ordered:
+            return
+        if name not in apps:
+            raise ConfigError("Unknown application dependency or client target")
+        if name in visiting:
+            raise ConfigError("Cycle in application dependencies")
+        visiting.add(name)
+        for dependency in apps[name].depends_on:
+            visit(dependency)
+        visiting.remove(name)
+        ordered[name] = apps[name]
+
+    visit(target)
+    if len(ordered) != len(apps):
+        raise ConfigError("Every application must be reachable from the client target")
+    return tuple(ordered.values())
+
+
 def parse_definition(data: Any, name: str, *, order_digest: str | None = None) -> Definition:
     _object(data, "profile", "version id repositories runtime services applications client verification", "setup limits")
     _number(data["version"], "version", 1)
@@ -195,29 +273,19 @@ def parse_definition(data: Any, name: str, *, order_digest: str | None = None) -
     if not isinstance(setup, list):
         raise ConfigError("setup must be an array")
     commands = tuple(_command(_object(step, "setup step", "id argv", "database"), db) for step in setup)
-    apps = data["applications"]
-    if not isinstance(apps, list) or len(apps) != 1:
-        raise ConfigError("Expected exactly one application")
-    app = _object(apps[0], "application", "id argv port ready", "database")
-    command = _command(app, db)
-    probe = _object(app["ready"], "readiness", "httpPath status")
-    path = probe["httpPath"]
-    if (not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", path)
-            or "//" in path or any(part in (".", "..") for part in path.split("/"))):
-        raise ConfigError("Expected a local HTTP readiness path")
-    application = Application(command.id, command.argv, command.database,
-                              _number(app["port"], "port", 65535), path,
-                              _number(probe["status"], "status", 299, 200))
-    if _object(data["client"], "client", "target")["target"] != application.id:
-        raise ConfigError("Client target must name the application")
-    names = [application.id, *(s.id for s in commands)] + ([db.id] if db else [])
+    client = _object(data["client"], "client", "target", "browser")
+    if "browser" in client and client["browser"] != "chromium":
+        raise ConfigError("Only the registered chromium browser client is supported")
+    target = client["target"]
+    applications = _applications(data["applications"], db, _name(target, "client target"))
+    names = [*(app.id for app in applications), *(s.id for s in commands)] + ([db.id] if db else [])
     if len(names) != len(set(names)) or set(names) & SUPERVISOR_ROLES:
         raise ConfigError("Duplicate or reserved role")
     verify = _object(data["verification"], "verification", "mode", "id version")
     if verify == {"mode": "project"}:
         verification = Verification("project")
     elif (verify == {"mode": "independent", "id": "order-retry", "version": 1}
-          and type(verify["version"]) is int and db and application.database
+          and type(verify["version"]) is int and db and applications[-1].database
           and isinstance(order_digest, str) and re.fullmatch(r"[0-9a-f]{64}", order_digest)):
         verification = Verification("independent", "order-retry", 1, order_digest)
     else:
@@ -226,7 +294,10 @@ def parse_definition(data: Any, name: str, *, order_digest: str | None = None) -
     effective = {k: _number(limits.get(k, cap), k, cap) for k, cap in LIMITS.items()}
     if max(v for k, v in effective.items() if k != "totalSeconds") > effective["totalSeconds"]:
         raise ConfigError("A step deadline exceeds totalSeconds")
-    plan = Plan(1, name, runtime, RUNTIMES[runtime], db, commands, application, verification, tuple(effective.items()))
+    plan = Plan(1, name, runtime, RUNTIMES[runtime], db, commands, applications, verification,
+                tuple(effective.items()), BROWSER_IMAGE if "browser" in client else None)
+    if len(set(plan.roles)) != len(plan.roles):
+        raise ConfigError("Role collides with a generated application probe")
     return Definition(plan, frozenset(repos))
 
 

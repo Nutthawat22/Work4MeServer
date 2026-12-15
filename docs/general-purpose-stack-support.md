@@ -1,6 +1,6 @@
 # General-purpose application-stack testing
 
-**Phases 6–9 implemented. Configured stacks are opt-in.** The [order benchmark](application-stack-testing.md) exercises independent verification. The [external http-server run](benchmarks/http-server.md) demonstrates onboarding through configuration and project tests.
+**Phases 6–10 implemented. Configured stacks are opt-in.** The [order benchmark](application-stack-testing.md) exercises independent verification. The [external http-server run](benchmarks/http-server.md) demonstrates onboarding through configuration and project tests.
 
 ## First release decision
 
@@ -8,7 +8,7 @@ Start with a Node/npm application, zero or one PostgreSQL service, optional setu
 
 Keep `node-npm` and `node-postgres` compatible. Reserve those names. The latter continues to require all six order checks, including the API restart. Never turn it into a weaker generic profile. New profiles are opt-in. Do not add a third hardcoded application.
 
-The first release excludes arbitrary Compose execution, project Docker builds, external shared databases, production credentials, browser automation and cross-machine deployment. Release two can add a frontend and browser client after the first independent application passes. Other language runtimes require their own dependency preparation and isolation tests.
+The first release excludes arbitrary Compose execution, project Docker builds, external shared databases, production credentials, browser automation and cross-machine deployment. Phase 10 adds multiple HTTP applications and an optional isolated Chromium client. Other language runtimes require their own dependency preparation and isolation tests.
 
 ## What a project supplies
 
@@ -137,3 +137,57 @@ The daemon validates pinned project inputs before admission. The runner passes t
 The Docker lane uses a scripted coding agent with the real daemon and ACP processes. It covers notes submission and reconnect, AI-SDLC commit and working-tree delivery, and independent order verification with both the compatibility name and a configured profile. AI-SDLC exposes the verification mode alongside the tested commit, execution ID and profile digest.
 
 The [external project acceptance test](benchmarks/http-server.md) runs separately with `./scripts/test-stack --external-live`. It delivered a change to a temporary copy of the public http-server project using live coding and review models. Both final receipts matched the delivered SHA and cleanup succeeded with zero repair turns. Phase 10 covers broader application topologies.
+
+
+## Phase 10 status
+
+### Multiple HTTP applications
+
+A version 1 profile can now declare one to four Node applications in the existing `applications` array. The initial cap bounds the number of simultaneous containers on a worker. The [notes web profile](../examples/profiles/notes-web-v1.json) declares a frontend that depends on a backend.
+
+```json
+{
+  "id": "web",
+  "argv": ["node", "web.js"],
+  "dependsOn": ["backend"],
+  "port": 9000,
+  "ready": {"httpPath": "/health", "status": 204}
+}
+```
+
+- Set `client.target` to the application the integration command will use. Every other application must be a direct or transitive dependency of that target. Use `database` for PostgreSQL bindings. Only application IDs belong in `dependsOn`.
+- The catalog starts from the target and visits dependencies in alphabetical order. It rejects missing references, cycles, duplicate edges, disconnected applications and collisions with generated role names. Array ordering does not affect the resolved plan. Each shared dependency starts once.
+- Each application receives its own `PORT`. A direct dependency named `backend` supplies `WORK4ME_BACKEND_URL=http://backend:8080`. IDs are uppercased and hyphens become underscores. The client receives the target's `BASE_URL`. The applications share the stack's internal network, so declaring dependencies controls startup and URL injection without providing network access control.
+- The supervisor waits for each application to pass readiness before launching its dependents. The dependency probes are named `probe-1`, `probe-2` and so on in startup order. The target keeps `probe`. The final receipt must include every probe in order. A failed check triggers a health check of every application before the runner can spend a repair turn. Readiness errors identify the affected application.
+- The journal covers every application and probe, including conditional diagnostic probes. Cleanup removes dependents before dependencies. Single-application profiles retain their previous pinned definition, digest and role names.
+
+### Run the web example
+
+Copy the contents of [the notes application](../benchmarks/notes-api/app) into a disposable project. Overlay [the web example](../examples/notes-web), replacing the original `work4me.json`. Commit the combined files. The form exercises create and read, so the benchmark's separate update bug does not affect this example. Install the operator profile outside the project, update its repository allowlist and follow the [preflight steps](#phase-6-preflight) with `notes-web-v1`.
+
+The HTTP test loads the form, submits a note, follows its redirect and fetches the saved note twice. It also checks that the server escapes HTML. The Docker tests exercise each failed readiness endpoint and a rendering error while both services are healthy.
+
+### Run the browser example
+
+Build the browser image from the operator-controlled Work4Me checkout. The daemon only resolves local images. It never builds Dockerfiles from the submitted repository. The image uses Node 22 and Debian Chromium Headless Shell. Rebuild with updated packages as part of worker maintenance.
+
+```sh
+docker build -t work4me/chromium:node22-bookworm-v1 docker/browser
+./scripts/test-stack --browser
+```
+
+The browser lane also needs the Node and PostgreSQL images used by `./scripts/test-stack`, npm registry access, Git and Bubblewrap. It uses a scripted coding agent and real Chromium. The default Docker lane stays usable without a browser image.
+
+To try the example in a disposable project, start with the notes web files above. Overlay [notes-browser](../examples/notes-browser), including both package manifests and `work4me.json`. The lockfile supplies `playwright-core`. Commit those files. Install [notes-browser-v1.json](../examples/profiles/notes-browser-v1.json) in the operator profile directory and replace its repository path with the canonical Git common directory. Run `work4me profiles check notes-browser-v1 --repository /path/to/checkout` and restart the daemon with that profile directory.
+
+For another project, set `"client": {"target": "web", "browser": "chromium"}` in its operator profile. Use the target application's actual ID. The submitted integration command launches Chromium through `process.env.WORK4ME_CHROMIUM_EXECUTABLE` and navigates to `process.env.BASE_URL`. The browser image is used only for this command. Unit tests, setup, applications and probes keep their existing runtime. The resolved browser image ID is included in the profile digest and checked against the final integration receipt.
+
+The browser runs inside the disposable integration container with a read-only root, private shared memory, a writable temporary filesystem, dropped capabilities and the stack's internal network. No host port, host IPC namespace, Docker socket, database credentials or writable host mount is provided to the client. The network allows the browser to reach stack services. The project controls the test, so this remains project-mode coverage unless a registered independent verifier is also configured.
+
+The example fills the labelled input, clicks **Save note**, checks the redirect and verifies the exact rendered text before and after a real page reload. Separate negative controls break the API response, change the UI label and remove the record before reload. After a failed assertion, the supervisor rechecks each application before permitting repair.
+
+### Browser failure artifacts
+
+The example emits the last interaction stage and up to 12 HTTP status codes on failure. It omits URLs, headers, cookies, response bodies, screenshots and HTML. The supervisor captures the last 2,048 UTF-8 bytes of the failed check and each application log after masking the generated database passwords. With four applications this is at most 10 KiB of log text. No paths supplied by the checkout are read for artifacts.
+
+For a repairable failure, inspect `stack.failureLogs` in the integration receipt in the daemon's `suite_receipts` table. For an inconclusive browser command, inspect `error.details.failureLogs`. Startup failures use the existing bounded setup diagnostics. Successful receipts exclude failure logs. Use synthetic data because application output can contain project-specific information.

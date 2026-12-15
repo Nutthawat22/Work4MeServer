@@ -12,7 +12,7 @@ from .catalog import Plan
 from .model import utc_now
 from .stack_evidence import StackPolicy, Verifier, client_assertion, diagnostic
 from .profiles import ContainerCommand, OfflineNodeExecutor, ResolvedProfile, SuiteReceipt, SuiteRun
-from .runner import AttemptContext
+from .runner import AttemptContext, AttemptFailure
 from .stack import Docker, ProfileStack, StackImages
 
 
@@ -30,7 +30,7 @@ class StackExecutor(OfflineNodeExecutor):
                 or (verifier and (verifier.identity != plan.verification or not verifier.identity.digest
                                   or not verifier.criteria))):
             raise ValueError("Stack images or verifier do not match the resolved plan")
-        self._policy = StackPolicy(plan, verifier.criteria if verifier else ())
+        self._policy = StackPolicy(plan, verifier.criteria if verifier else (), images.browser)
         self.profile = ResolvedProfile(plan.id, images.node, None, images.postgres, self._policy)
 
     async def execute(self, run: SuiteRun, suite: str, checkout: Path, dependencies: Path) -> SuiteReceipt:
@@ -63,14 +63,21 @@ class StackExecutor(OfflineNodeExecutor):
         }
         last = next((s for s in steps if s.exit_code), steps[-1])
         if last.role == "client" and last.exit_code:
-            failure_id = client_assertion(last)
+            try:
+                failure_id = client_assertion(last)
+            except AttemptFailure as exc:
+                if stack.failure_logs:
+                    exc.details = {**(exc.details or {}), "failureLogs": stack.failure_logs}
+                raise
         if failure_id:
             roles = self._policy.roles
             if (last.role not in roles or last.exit_code != 1 or steps[-1].exit_code != 0
-                    or [s.role for s in steps] != [*roles[:roles.index(last.role) + 1], "diagnose"]
+                    or [s.role for s in steps] != [*roles[:roles.index(last.role) + 1], *self._policy.plan.diagnostics]
                     or sum(s.exit_code != 0 for s in steps) != 1):
                 raise diagnostic(last)
             evidence["failureId"] = failure_id
+            if stack.failure_logs:
+                evidence["failureLogs"] = stack.failure_logs
         elif not self._policy.accepts(evidence, self.profile.image, self.profile.postgres):
             raise diagnostic(last)
         output = f"Failure ID: {failure_id}\n{last.output}" if failure_id else last.output

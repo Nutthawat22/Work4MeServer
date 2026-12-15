@@ -273,3 +273,63 @@ def test_profile_directory_in_linked_checkout_is_rejected(profiles, repo, workdi
         assert store.lookup_request("linked") is None
     finally:
         store.close()
+
+
+def test_single_app_pins_survive_multi_app_upgrade():
+    assert parse_definition(example(), NAME).plan.snapshot()["digest"] == (
+        "240636c66bbe93307e40d878c47071bc0404cb8b39999e388fb059299429f047"
+    )
+
+
+def test_application_graph_is_canonical_and_shared_dependencies_run_once():
+    data = example("notes-web-v1")
+    web, api = data["applications"]
+    web["dependsOn"] = ["search", "audit"]
+    data["applications"].extend([{**web, "id": name, "dependsOn": ["backend"]} for name in web["dependsOn"]])
+    plan = parse_definition(data, data["id"]).plan
+    assert [app.id for app in plan.applications] == ["backend", "audit", "search", "web"]
+    assert plan.application.id == "web"
+    assert plan.snapshot()["definition"]["cleanupOrder"] == list(reversed(plan.roles))
+    web["dependsOn"].reverse()
+    data["applications"].reverse()
+    assert parse_definition(data, data["id"]).plan.snapshot() == plan.snapshot()
+    api["port"] += 1
+    assert parse_definition(data, data["id"]).plan.snapshot() != plan.snapshot()
+
+
+@pytest.mark.parametrize("depends", ["backend", [None], ["db"], ["web"], ["backend", "backend"], []])
+def test_invalid_dependencies_fail_during_resolution(depends):
+    data = example("notes-web-v1")
+    data["applications"][0]["dependsOn"] = depends
+    with pytest.raises(ConfigError):
+        parse_definition(data, data["id"])
+
+
+def test_cycle_and_generated_role_collisions_fail_during_resolution():
+    data = example("notes-web-v1")
+    data["applications"][1]["dependsOn"] = ["web"]
+    with pytest.raises(ConfigError, match="Cycle"):
+        parse_definition(data, data["id"])
+    for name in ("probe-1", "diagnose-1"):
+        data = example("notes-web-v1")
+        data["setup"][0]["id"] = name
+        with pytest.raises(ConfigError, match="collides"):
+            parse_definition(data, data["id"])
+
+
+@pytest.mark.parametrize("value", [None, False, "firefox", "custom:latest", {"image": "custom"}])
+def test_browser_client_is_operator_registered(value):
+    data = example("notes-browser-v1")
+    data["client"]["browser"] = value
+    with pytest.raises(ConfigError, match="chromium"):
+        parse_definition(data, data["id"])
+
+
+def test_browser_selection_changes_pinned_plan():
+    data = example("notes-browser-v1")
+    browser = parse_definition(data, data["id"]).plan
+    del data["client"]["browser"]
+    http = parse_definition(data, data["id"]).plan
+    assert browser.roles == http.roles
+    assert browser.browser_image and http.browser_image is None
+    assert browser.snapshot()["digest"] != http.snapshot()["digest"]

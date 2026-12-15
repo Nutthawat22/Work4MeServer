@@ -22,7 +22,7 @@ ORDER_PLAN = Plan(
     1, "node-postgres", "node22-npm", RUNTIMES["node22-npm"],
     Database("db", "postgres16", "orders", SERVICES["postgres16"]),
     (Command("migrate", ("npm", "run", "migrate"), "db"), Command("seed", ("npm", "run", "seed"), "db")),
-    Application("api", ("npm", "start"), "db", 3000, "/health", 200),
+    (Application("api", ("npm", "start"), "db", 3000, "/health", 200),),
     Verification("independent", "order-retry", 1), tuple(LIMITS.items()),
 )
 # Cleanup order for stacks journaled before plans were persisted (token-only records).
@@ -40,21 +40,23 @@ class StackError(Exception):
 class StackImages:
     node: str
     postgres: str | None
+    browser: str | None = None
 
     @classmethod
     async def resolve(cls, docker: Docker, node: str = "node:22-bookworm-slim",
-                      postgres: str | None = "postgres:16-alpine") -> StackImages:
+                      postgres: str | None = "postgres:16-alpine", browser: str | None = None) -> StackImages:
         async def local(tag: str) -> str:
             image = await docker.call("image", "inspect", "--format", "{{.Id}}", "--", tag)
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
                 raise StackError(f"Cannot resolve local image {tag}")
             return image
 
-        return cls(await local(node), None if postgres is None else await local(postgres))
+        return cls(await local(node), None if postgres is None else await local(postgres),
+                   None if browser is None else await local(browser))
 
     @classmethod
     async def for_plan(cls, docker: Docker, plan: Plan) -> StackImages:
-        return await cls.resolve(docker, plan.image, plan.service.image if plan.service else None)
+        return await cls.resolve(docker, plan.image, plan.service.image if plan.service else None, plan.browser_image)
 
 
 @dataclass(frozen=True)
@@ -156,15 +158,20 @@ class ProfileStack:
                  plan: Plan = ORDER_PLAN, deadline: float | None = None):
         if plan.service is not None and images.postgres is None:
             raise ValueError("The plan declares a database but no PostgreSQL image was resolved")
+        if bool(plan.browser_image) != bool(images.browser):
+            raise ValueError("Browser image does not match the client plan")
         self.ctx = ctx
         self.images = images
         self.docker = docker
         self.plan = plan
         self.limits = dict(plan.limits)
         self.deadline = self.limits["totalSeconds"] if deadline is None else deadline
-        self.base_url = f"http://{plan.application.id}:{plan.application.port}"
+        self.base_url = plan.application.url
+        self.apps = {app.id: app for app in plan.applications}
+        self.probing: str | None = None
         self.phase = "prepare"
         self.steps: list[Step] = []
+        self.failure_logs: dict[str, str] = {}
         self.ids: dict[str, str] = {}
         self._admin, self._app, self._reader = (secrets.token_hex(24) for _ in range(3))
 
@@ -178,8 +185,11 @@ class ProfileStack:
 
     def _env(self, command: Command) -> dict[str, str]:
         env = {} if command.database is None else {"DATABASE_URL": self._url("app", self._app)}
-        if command is self.plan.application:
-            env["PORT"] = str(self.plan.application.port)
+        if isinstance(command, Application):
+            env["PORT"] = str(command.port)
+            for name in command.depends_on:
+                key = "WORK4ME_" + name.upper().replace("-", "_") + "_URL"
+                env[key] = self.apps[name].url
         return env
 
     async def _logs(self, role: str) -> str:
@@ -187,6 +197,16 @@ class ProfileStack:
         for value in (self._admin, self._app, self._reader):
             output = output.replace(value, "[redacted]")
         return output[-6000:]
+
+    async def _capture_failure(self, failed: Step) -> None:
+        """Retain bounded text only. No host output mount or candidate-selected paths."""
+        for role in (failed.role, *self.apps):
+            try:
+                text = failed.output if role == failed.role else await self._logs(role)
+            except StackError:
+                continue
+            if text:
+                self.failure_logs[role] = text.encode("utf-8")[-2048:].decode("utf-8", "ignore")
 
     async def _launch(self, role: str, *args: str) -> str:
         # Only names in the journaled cleanup order may ever be created.
@@ -205,7 +225,7 @@ class ProfileStack:
                     *, limit: int = 60) -> Step | None:
         self._phase(role)
         start = monotonic()
-        application = role == self.plan.application.id
+        application = role in self.apps
         options = ["--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop", "ALL",
                    "--init", "--tmpfs", "/tmp:rw,nosuid,size=1g", "-e", "HOME=/tmp"]
         if application:
@@ -219,7 +239,12 @@ class ProfileStack:
                     "work4me", *argv)
         for key, value in env.items():
             options.extend(["-e", f"{key}={value}"])
-        container = await self._launch(role, *options, "--entrypoint", "/usr/bin/timeout", self.images.node,
+        image = self.images.node
+        if role == "client" and self.images.browser:
+            image = self.images.browser
+            # A private shared-memory segment, never the host IPC namespace.
+            options.extend(["--shm-size", "256m"])
+        container = await self._launch(role, *options, "--entrypoint", "/usr/bin/timeout", image,
                                        "-k", "5", str(limit), *argv)
         if application:
             return None
@@ -254,7 +279,7 @@ class ProfileStack:
                                "GRANT CREATE ON SCHEMA public TO app; "
                                "ALTER DEFAULT PRIVILEGES FOR ROLE app IN SCHEMA public GRANT SELECT ON TABLES TO reader")
 
-    async def _ready(self, role: str) -> None:
+    async def _ready(self, role: str, app: Application) -> None:
         # Probe via the same network alias used by the client, without project code.
         probe = """
         (async () => {
@@ -269,10 +294,11 @@ class ProfileStack:
           }
         })()
         """
-        app = self.plan.application
+        self.probing = app.id
         await self._node(role, None, ("node", "-e", probe),
-                         {"BASE_URL": self.base_url, "READY_PATH": app.path, "READY_STATUS": str(app.status)},
+                         {"BASE_URL": app.url, "READY_PATH": app.path, "READY_STATUS": str(app.status)},
                          limit=self.limits["readySeconds"])
+        self.probing = None
 
     async def verify(self, source: Path, *, original: str | None = None) -> Step:
         """Trusted benchmark hook. Only the supervisor can restart the application."""
@@ -282,7 +308,7 @@ class ProfileStack:
         if original is not None:
             self._phase("restart")
             await self.docker.call("restart", "-t", "2", self.ids[self.plan.application.id])
-            await self._ready("probe2")
+            await self._ready("probe2", self.plan.application)
             env["ORIGINAL"] = original
         result = await self._node("recheck" if original else "verify", source, ("node", "verify.mjs"), env)
         assert result is not None
@@ -303,7 +329,6 @@ class ProfileStack:
         token = self.ctx.begin_stack(execution_id, engine, cleanup_order)
         self.network = f"w4m-{token}"
         self.label = f"{LABEL}={token}"
-        app = self.plan.application
         try:
             async with asyncio.timeout(self.deadline):
                 self._phase("network")
@@ -313,27 +338,38 @@ class ProfileStack:
                 for command in self.plan.setup:
                     await self._node(command.id, source, command.argv, self._env(command),
                                      limit=self.limits["setupSeconds"])
-                await self._node(app.id, source, app.argv, self._env(app), limit=self.limits["totalSeconds"])
-                await self._ready("probe")
+                for app, probe in zip(self.plan.applications, self.plan.probes, strict=True):
+                    await self._node(app.id, source, app.argv, self._env(app), limit=self.limits["totalSeconds"])
+                    await self._ready(probe, app)
                 client = await self._node("client", source, self.ctx.claim.inputs["integration"],
                                           {"BASE_URL": self.base_url}, limit=self.limits["suiteSeconds"])
                 if client and not client.exit_code and verify:
                     await verify(self)
                 if self.steps[-1].exit_code:
+                    if self.images.browser:
+                        await self._capture_failure(self.steps[-1])
                     # A lost service must not spend a code repair on a client-side symptom.
-                    await self._ready("diagnose")
+                    for app, role in zip(self.plan.applications, self.plan.diagnostics, strict=True):
+                        await self._ready(role, app)
                 return self.steps
         except (StackError, TimeoutError) as exc:
             logs = {}
             service = self.plan.service.id if self.plan.service else None
-            for role in dict.fromkeys(r for r in (self.phase, app.id, service) if r):
+            for role in dict.fromkeys(r for r in (self.phase, *self.apps, service) if r):
                 if role in self.ids:
                     try:
                         logs[role] = await self._logs(role)
                     except StackError:
                         pass
-            raise AttemptFailure("setup", f"Integration stack failed during {self.phase}: {str(exc) or 'timeout'}",
-                                 retryable=True, stage="test", details={"phase": self.phase, "logs": logs}) from exc
+            details = {"phase": self.phase, "logs": logs}
+            if self.failure_logs:
+                details["failureLogs"] = self.failure_logs
+            phase = self.phase
+            if self.probing:
+                details["application"] = self.probing
+                phase += f" for {self.probing}"
+            raise AttemptFailure("setup", f"Integration stack failed during {phase}: {str(exc) or 'timeout'}",
+                                 retryable=True, stage="test", details=details) from exc
         finally:
             # Cancellation can also arrive after the client exits, during teardown.
             teardown = asyncio.create_task(self._finish(token, engine, execution_id, cleanup_order))

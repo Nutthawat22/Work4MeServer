@@ -281,3 +281,34 @@ def test_external_http_server(repo, workdir, service, acp_clients):
     assert [s["role"] for s in stack["steps"]] == ["probe", "client"]
     print(json.dumps({"executionId": result["testExecutionId"], "profileDigest": result["profileDigest"],
                       "suiteMs": {r["suite"]: r["elapsedMs"] for r in receipts}, "stack": stack}), flush=True)
+
+
+@pytest.mark.skipif(os.getenv("WORK4ME_BROWSER_TEST") != "1", reason="requires the browser client image")
+def test_browser_acp_delivery(repo, workdir, service, acp_clients):
+    examples = BENCHMARK.parents[1] / "examples"
+    for source in (BENCHMARK.parent / "notes-api" / "app", examples / "notes-web", examples / "notes-browser"):
+        shutil.copytree(source, repo.path, dirs_exist_ok=True, ignore=shutil.ignore_patterns("node_modules"))
+    git("add", "-A", cwd=repo.path)
+    web = repo.path / "web.js"
+    web.write_text(web.read_text().replace("Save note", "Submit"))
+    (workdir / "reference.patch").write_text(git("diff", "-R", "--", "web.js", cwd=repo.path) + "\n")
+    git("add", "web.js", cwd=repo.path)
+    git("commit", "-qm", "Notes web form", cwd=repo.path)
+    repo.sha = git("rev-parse", "HEAD", cwd=repo.path)
+    checks = json.loads((repo.path / "work4me.json").read_text())
+    directory = workdir / "profiles"
+    directory.mkdir()
+    filename = checks["testProfile"] + ".json"
+    profile = json.loads((examples / "profiles" / filename).read_text())
+    profile["repositories"] = [str(repo.path / ".git")]
+    (directory / filename).write_text(json.dumps(profile))
+    env = scripted_daemon(workdir, service, workdir, WORK4ME_PROFILE_DIR=str(directory))
+    request = submit_request(repo, "browser", testEnvRef=None, **checks,
+                             planMd="Update the submit button label.",
+                             specMd="AC-1 Use Save note and preserve the saved note after reload.")
+    job = submit_and_reconnect(request, acp_clients, env, timeout=300)
+    receipts, evidence = check_delivery(repo, env, job, checks["testProfile"], "project")
+    assert all(r["command"] == checks[r["suite"]] for r in receipts)
+    assert evidence["browser"] == "chromium" and evidence["browserImage"].startswith("sha256:")
+    assert evidence["browserImage"] != evidence["node"]
+    assert [s["role"] for s in evidence["steps"]] == ["schema", "probe-1", "probe", "client"]
