@@ -1,6 +1,6 @@
 # General-purpose application-stack testing
 
-**Phases 6 and 7 implemented. Generic execution remains disabled.** The [order benchmark](application-stack-testing.md) demonstrated the complete workflow. The next goal is for an operator to onboard a different application by supplying configuration and tests, without editing Work4Me's Python code.
+**Phases 6–8 implemented. Generic job admission and execution remain disabled.** The [order benchmark](application-stack-testing.md) demonstrated the complete workflow. The next goal is for an operator to onboard a different application by supplying configuration and tests, without editing Work4Me's Python code.
 
 ## First release decision
 
@@ -120,4 +120,14 @@ Roll out with the profile directory unset by default. To stop new admissions, di
 - [benchmarks/notes-api](../benchmarks/notes-api/app) is the second benchmark (port 8080, `/readyz`, `db:init`, `serve`, `test`, `test:http`). The app is the failing baseline: `PUT` echoes the new text without saving it, so a later read returns the old text. `reference.patch` makes it persist.
 - `tests/test_profile_stack.py` runs in `scripts/test-stack`. On Docker, the baseline fails only the persistence assertion (the 404 check passes) and the reference passes twice on fresh databases. Two concurrent notes executions have distinct networks and credentials, no host ports, cannot read each other's notes and cannot reach each other's database. The file also covers a stateless stack, cancellation during setup and testing, and a daemon killed after creation that restarts without `WORK4ME_PROFILE_DIR`. Only owned resources disappear and an unrelated `w4m-*` container survives. The order reference tests still pass.
 
-**Next implementation ticket** — Phase 8 moves fixture-specific verification and repair rules behind verifier and evidence interfaces.
+## Phase 8 status
+
+The suite executor accepts a resolved plan and an optional trusted verifier. The verifier registry selects the order compatibility plan and checks pinned verifier artifacts before installing dependencies. Only the order adapter interprets the six order criteria and requests the supervised restart.
+
+Integration receipts contain version 1 stack evidence. Project mode requires every setup step, the readiness probe and the submitted client command. Independent mode also requires the verifier, second probe, recheck and all registered criteria. The final gate checks ordered roles, timings, image IDs, plan digest, verification mode, verifier identity and cleanup. A pending cleanup journal blocks delivery. Offline Node profiles retain their original digest format.
+
+A named Node TAP assertion can drive a repair after the diagnostic probe succeeds. Mixed failures and malformed verifier reports are inconclusive. The Docker tests exercise the notes baseline and reference through the project executor. The order job exercises an outage, retry, one repair and final publication.
+
+Stack candidates must preserve the submitted npm test scripts and their lifecycle hooks. The Git comparison flags removed test files, fewer recognizable test cases or assertions per file, and added skip, only or todo markers. These checks are heuristic. Review still needs to assess whether the assertions test the intended behavior.
+
+**Next implementation ticket** — Phase 9 connects pinned profiles to job execution, ACP and AI-SDLC, then exercises a separate project end to end.

@@ -17,7 +17,12 @@ from work4me.profiles import ResolvedProfile, SuiteReceipt, SuiteRun, require_fi
 from work4me.protocol import parse_request, retry_fingerprint, submit_fingerprint
 from work4me.runner import AttemptFailure, JobRunner
 from work4me.stack import NodePostgresStack, Step
-from work4me.order_evidence import CRITERIA, REQUIRED, classify, client_assertion
+from work4me.order_evidence import CRITERIA, classify
+from work4me.stack import ORDER_PLAN
+from work4me.stack_evidence import StackPolicy, client_assertion
+
+POLICY = StackPolicy(replace(ORDER_PLAN, verification=replace(ORDER_PLAN.verification, digest="a" * 64)),
+                     tuple(CRITERIA))
 from work4me.store import Store
 
 BENCHMARK = Path(__file__).resolve().parents[1] / "benchmarks" / "order-retry"
@@ -134,6 +139,8 @@ def test_setup_retry_then_repair_and_exact_delivery(repo, workdir, monkeypatch):
 
 @pytest.mark.parametrize("role,code,output", [
     ("verify", 0, "not JSON"),
+    ("recheck", 0, '{"passed": [], "passed": ["AC-6"]}'),
+    ("recheck", 0, '{"passed": ["AC-6"], "error": "outage"}'),
     ("verify", 0, '{"passed": ["AC-1"]}'),
     ("verify", 0, json.dumps({"passed": CRITERIA[:5]})),
     ("recheck", 0, '{"passed": ["AC-6"], "failed": "AC-6"}'),
@@ -158,14 +165,14 @@ def test_only_explicit_assertions_are_repairable():
         client_assertion(Step("client", 1, "not ok 1 - order\n  code: 'ECONNRESET'", 10))
 
 
-@pytest.mark.parametrize("change", ["cleanup", "postgres", "verifier", "passed", "missing", "failed", "pending"])
+@pytest.mark.parametrize("change", ["cleanup", "postgres", "verifier", "passed", "missing", "failed", "pending", "mode", "planDigest", "verifierId", "version"])
 def test_delivery_rechecks_stack_evidence(change):
-    profile = ResolvedProfile("node-postgres", "node-id", None, "postgres-id", "verifier-id")
+    profile = ResolvedProfile("node-postgres", "node-id", None, "postgres-id", POLICY)
     run = SuiteRun("final", "candidate")
     inputs = {"unit": ["npm", "test"], "integration": ["npm", "run", "test:integration"],
               "testProfile": profile.name}
-    evidence = {"cleanup": "verified", "postgres": profile.postgres, "verifier": profile.verifier,
-                "passed": CRITERIA, "steps": [{"role": role, "exitCode": 0} for role in REQUIRED]}
+    evidence = {**POLICY.header(profile.image, profile.postgres),
+                "passed": CRITERIA, "steps": [{"role": role, "exitCode": 0, "elapsedMs": 1} for role in POLICY.roles]}
     records = [SuiteReceipt(run, profile, suite, tuple(inputs[suite]), "now", 100, 0, "").record()
                for suite in ("unit", "integration")]
     records[1]["stack"] = evidence
@@ -192,7 +199,7 @@ def test_final_confirmation_compares_assertion_identity(repo, workdir, monkeypat
     calls = []
     session = SimpleNamespace(location=f"--git-dir={repo.path}/.git", worktree=f"--work-tree={repo.path}")
     ctx = SimpleNamespace(progress=lambda *args, **kwargs: None)
-    suites = SimpleNamespace(profile=ResolvedProfile("node-postgres", "node", None, "pg", "verifier"))
+    suites = SimpleNamespace(profile=ResolvedProfile("node-postgres", "node", None, "pg", POLICY))
 
     async def fail(ctx, root, run, suites):
         calls.append(run.execution_id)
@@ -225,3 +232,70 @@ def test_stack_cannot_bypass_or_select_its_own_verifier(workdir, trusted, enable
     with pytest.raises(AttemptFailure) as error:
         asyncio.run(executor.run(ctx))
     assert error.value.kind == "setup" and not error.value.retryable
+
+
+@pytest.mark.parametrize("change", ["noop", "delete", "skip", "empty", "add"])
+def test_stack_checks_are_compared_to_base(repo, change):
+    from work4me.check_integrity import require_preserved_checks
+
+    shutil.copytree(BENCHMARK / "app", repo.path, dirs_exist_ok=True, ignore=shutil.ignore_patterns("node_modules"))
+    git("add", "-A", cwd=repo.path)
+    git("commit", "-qm", "base", cwd=repo.path)
+    base = git("rev-parse", "HEAD", cwd=repo.path)
+    test = repo.path / "api.test.js"
+    if change == "noop":
+        package = repo.path / "package.json"
+        data = json.loads(package.read_text())
+        data["scripts"]["test:integration"] = "true"
+        package.write_text(json.dumps(data))
+    elif change == "delete":
+        test.unlink()
+    elif change == "skip":
+        test.write_text(test.read_text().replace("test(", "test.skip("))
+    elif change == "empty":
+        test.write_text("process.exit(0)")
+    else:
+        test.write_text(test.read_text() + "\ntest('extra', () => assert.ok(true));\n")
+    git("add", "-A", cwd=repo.path)
+    candidate = git("write-tree", cwd=repo.path)
+    inputs = json.loads((repo.path / "work4me.json").read_text())
+    check = require_preserved_checks(f"--git-dir={repo.path}/.git", base, candidate, inputs)
+    if change == "add":
+        asyncio.run(check)
+    else:
+        with pytest.raises(AttemptFailure, match="required project checks"):
+            asyncio.run(check)
+
+
+@pytest.mark.parametrize("change", ["duplicate", "reorder", "unexpected", "duration", "contradiction"])
+def test_ordered_success_evidence_is_strict(change):
+    steps = [{"role": role, "exitCode": 0, "elapsedMs": 1} for role in POLICY.roles]
+    evidence = {**POLICY.header("node", "pg"), "passed": CRITERIA, "steps": steps}
+    if change == "duplicate":
+        steps[1] = steps[0]
+    elif change == "reorder":
+        steps.reverse()
+    elif change == "unexpected":
+        steps.append({"role": "diagnose", "exitCode": 0, "elapsedMs": 1})
+    elif change == "duration":
+        steps[0]["elapsedMs"] = False
+    else:
+        evidence["failed"] = "AC-1"
+    assert not POLICY.accepts(evidence, "node", "pg")
+
+
+def test_mixed_tap_failures_are_inconclusive():
+    tap = "not ok 1 - outage\n  code: 'ECONNRESET'\nnot ok 2 - incorrect\n  code: 'ERR_ASSERTION'"
+    with pytest.raises(AttemptFailure, match="Inconclusive"):
+        client_assertion(Step("client", 1, tap, 10))
+
+
+def test_changed_verifier_is_rejected_before_install(tmp_path):
+    from work4me.verifiers import Verifiers
+
+    async def unexpected_install(*args):
+        pytest.fail("changed dependencies must not be installed")
+
+    plan = replace(POLICY.plan, id="another-profile")
+    with pytest.raises(AttemptFailure, match="changed since admission"):
+        asyncio.run(Verifiers(BENCHMARK).prepare(plan, tmp_path / "trusted", "node", unexpected_install))

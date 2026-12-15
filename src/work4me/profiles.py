@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from .model import utc_now
-from .order_evidence import valid_stack_evidence
+from .stack_evidence import StackPolicy
 from .runner import AttemptContext, AttemptFailure
 
 SUITES = ("unit", "integration")
@@ -25,14 +25,14 @@ class ResolvedProfile:
     image: str
     environment_ref: str | None
     postgres: str | None = None
-    verifier: str | None = None
+    policy: StackPolicy | None = None
 
     @property
     def digest(self) -> str:
         values = asdict(self)
-        if self.postgres is None and self.verifier is None:
+        if self.postgres is None and self.policy is None:
             # Preserve the existing node-npm digest across upgrades.
-            del values["postgres"], values["verifier"]
+            del values["postgres"], values["policy"]
         settings = json.dumps(values, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(settings.encode()).hexdigest()
 
@@ -126,8 +126,13 @@ def require_final_receipts(ctx: AttemptContext, run: SuiteRun, candidate: str, p
     }
     invalid = AttemptFailure("verification", "Missing or mismatched final suite receipts", retryable=True,
                              stage="test", details={"candidate": candidate, "executionId": run.execution_id})
-    if (run.phase != "final" or run.revision != candidate or profile.name != inputs["testProfile"]
+    if ((profile.policy is None and profile.name != "node-npm")
+            or run.phase != "final" or run.revision != candidate or profile.name != inputs["testProfile"]
             or profile.environment_ref != inputs.get("testEnvRef")):
+        raise invalid
+
+    snapshot = getattr(ctx.claim, "profile_snapshot", None)
+    if snapshot is not None and (not profile.policy or profile.policy.plan.snapshot() != snapshot):
         raise invalid
 
     pending = set(SUITES)
@@ -137,9 +142,11 @@ def require_final_receipts(ctx: AttemptContext, run: SuiteRun, candidate: str, p
                 or type(receipt.get("exitCode")) is not int or receipt["exitCode"] != 0
                 or any(key not in receipt or receipt[key] != value for key, value in expected.items())):
             raise invalid
-        if profile.name == "node-postgres" and suite == "integration":
-            if (ctx.pending_stacks() or "failureId" in receipt
-                    or not valid_stack_evidence(receipt.get("stack"), profile.postgres, profile.verifier)):
+        if "failureId" in receipt or ("stack" in receipt and (suite != "integration" or not profile.policy)):
+            raise invalid
+        if profile.policy and suite == "integration":
+            if (ctx.pending_stacks()
+                    or not profile.policy.accepts(receipt.get("stack"), profile.image, profile.postgres)):
                 raise invalid
         pending.remove(suite)
     if pending:

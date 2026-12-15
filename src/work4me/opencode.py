@@ -14,6 +14,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
+from .catalog import Plan
+from .check_integrity import require_preserved_checks
 from .config import Settings, parse_env_file
 from .errors import ConfigError
 from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
@@ -23,6 +25,7 @@ from .profiles import SUITES, OfflineNodeExecutor, SuiteExecutor, SuiteRun, requ
 from .runner import AttemptContext, AttemptFailure
 from .stack import Docker, StackError, StackImages, cleanup
 from .stack_suites import StackExecutor
+from .verifiers import Verifiers
 from .store import Claim
 
 _PROFILE_CONFIG = Path("config/opencode/work4me.json")
@@ -130,7 +133,7 @@ class OpenCodeExecutor:
 
     def __init__(self, settings: Settings) -> None:
         # Only a trusted host can select this fixture. Never resolve it from a submitted checkout.
-        self._order_benchmark = settings.order_benchmark
+        self._verifiers = Verifiers(settings.order_benchmark)
         assert settings.coding_model is not None
         self._coding_model = settings.coding_model
         self._review_model = settings.orchestrator_model or settings.coding_model
@@ -278,7 +281,8 @@ class OpenCodeExecutor:
                 prompt=(
                     "Review the actual staged change in /input/changes.diff against /input/plan.md "
                     "and /input/spec.md. Read the checkout for context as needed. Identify correctness issues "
-                    "and explain requirement coverage. Review only concrete mismatches or regressions. "
+                    "and explain requirement coverage. Check for removed, disabled or weakened tests and no-op "
+                    "replacements of required scripts. Review only concrete mismatches or regressions. "
                     f"After your approval, Work4Me regenerates package-lock.json from package.json and runs "
                     f"`{unit}` and `{integration}` itself, so do not judge the lock file or whether those commands "
                     "pass. Before the verdict, write one line that starts with COVERED: and lists the acceptance "
@@ -375,6 +379,8 @@ class OpenCodeExecutor:
             candidate = await self._save_test_tree(ctx, session, reviewed, candidate, round_no)
             kind = "checks"
             if passed:
+                if suites.profile.policy:
+                    await require_preserved_checks(session.location, claim.base_commit, candidate, claim.inputs)
                 kind, extra, suite, verified = await self._verify_candidate(
                     ctx, root, session, reviewed, candidate, suites, checkpoint,
                 )
@@ -389,8 +395,8 @@ class OpenCodeExecutor:
             findings = re.split(r"(?m)^## ", report)
             failed_sections = sorted(section for section in findings[1:]
                                      if re.search(r"\b(failed|rejected|required)\b", section.partition("\n")[0]))
-            if suites.profile.name == "node-postgres":
-                # Independent benchmark runs generate new request IDs even for unchanged code.
+            if suites.profile.policy:
+                # Use stable assertion IDs across fresh stacks.
                 failed_sections = [_stable_failure(section) for section in failed_sections]
             failure = (kind, candidate, failed_sections)
             unchanged = unchanged + 1 if failure == previous_failure else 0
@@ -655,8 +661,7 @@ class OpenCodeExecutor:
                 reports.append((int(attempt), path))
         return str(max(reports)[1]) if reports else None
 
-    async def _stack_executor(self, ctx: AttemptContext, root: Path) -> StackExecutor:
-        assert self._order_benchmark is not None
+    async def _stack_executor(self, ctx: AttemptContext, root: Path, plan: Plan) -> StackExecutor:
         docker = Docker()
         for token, (engine, roles) in ctx.pending_stack_records().items():
             try:
@@ -665,26 +670,19 @@ class OpenCodeExecutor:
                 raise AttemptFailure("cleanup", str(exc), retryable=True, stage="test") from exc
             ctx.finish_stack(token)
         try:
-            images = await StackImages.resolve(docker, self._image)
+            images = await StackImages.for_plan(docker, plan)
         except StackError as exc:
             raise AttemptFailure("setup", str(exc), retryable=True, stage="test") from exc
-        verifier = root / "verifier"
-        verifier.mkdir()
-        for name in ("package.json", "package-lock.json"):
-            shutil.copyfile(self._order_benchmark / "app" / name, verifier / name)
-        code, output = await self._install(verifier, images.node)
-        if code:
-            raise AttemptFailure("setup", "Cannot install locked verifier dependencies", retryable=True,
-                                 stage="test", details={"exitCode": code, "output": output})
-        shutil.copyfile(self._order_benchmark / "verify.mjs", verifier / "verify.mjs")
-        return StackExecutor(ctx, images, docker, self._docker, verifier)
+        plan, verifier = await self._verifiers.prepare(plan, root / "verifier", images.node, self._install)
+        return StackExecutor(ctx, images, docker, self._docker, plan, verifier)
 
     async def run(self, ctx: AttemptContext) -> None:
         profile = ctx.claim.inputs["testProfile"]
         ref = ctx.claim.inputs.get("testEnvRef")
-        if profile == "node-postgres" and self._order_benchmark is not None:
+        plan = self._verifiers.legacy_plan(profile, self._image)
+        if plan is not None:
             if self._test_bypass or ref is not None:
-                raise AttemptFailure("setup", "The order benchmark requires testing and its own environment",
+                raise AttemptFailure("setup", "Stack profiles require testing and their own environment",
                                      retryable=False)
         elif profile != "node-npm":
             raise AttemptFailure("setup", "OpenCode pilot requires testProfile node-npm", retryable=False)
@@ -716,8 +714,8 @@ class OpenCodeExecutor:
                     result = "bypassed"
                 else:
                     suites: SuiteExecutor
-                    if profile == "node-postgres":
-                        suites = await self._stack_executor(ctx, root)
+                    if plan is not None:
+                        suites = await self._stack_executor(ctx, root, plan)
                     else:
                         environment = self._test_environment(ref, root) if ref is not None else None
                         suites = OfflineNodeExecutor(ctx, await self._image_id(), environment, self._docker)
@@ -732,6 +730,8 @@ class OpenCodeExecutor:
                     require_final_receipts(ctx, verified, candidate, suites.profile)
                     evidence = {"testExecutionId": verified.execution_id, "profileDigest": suites.profile.digest,
                                 "testProfile": suites.profile.name}
+                    if suites.profile.policy:
+                        evidence["verificationMode"] = suites.profile.policy.plan.verification.mode
                 tested = await publish_tested(
                     claim, reviewed, candidate,
                     f"Work4Me tests {result} for {claim.job_id}\n\nunit: {unit} ({result})\n"

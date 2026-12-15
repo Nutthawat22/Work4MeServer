@@ -472,3 +472,66 @@ def test_restart_without_profile_removes_only_owned_resources(repo, workdir, not
 
 if __name__ == "__main__":
     asyncio.run(crash_target(Path(sys.argv[1]), sys.argv[2]))
+
+
+@real
+def test_project_executor_records_assertion_and_final_evidence(context, notes_apps, tmp_path):
+    from work4me.profiles import SuiteRun, require_final_receipts
+    from work4me.stack_suites import StackExecutor
+
+    context.claim.inputs["testProfile"] = NOTES_PLAN.id
+
+    async def offline(workspace, image, network, *command, environment=None):
+        return 0, await docker.call("run", "--rm", "--network", network, "-v", f"{workspace}:/app",
+                                    "-w", "/app", image, *command, timeout=30)
+
+    docker = Docker()
+
+    async def run():
+        images = await StackImages.for_plan(docker, NOTES_PLAN)
+        executor = StackExecutor(context, images, docker, offline, NOTES_PLAN)
+        baseline = notes_apps["baseline"]
+        failed = await executor.execute(SuiteRun("staged", "tree"), "integration", baseline, baseline)
+        assert failed.failure_id == "assertion:client:updates a note and returns the latest text on a later read"
+        assert failed.stack["steps"][-1]["role"] == "diagnose"
+        reference = notes_apps["reference"]
+        final = SuiteRun("final", "candidate")
+        unit = shutil.copytree(reference, tmp_path / "unit", ignore=shutil.ignore_patterns("node_modules"))
+        await executor.execute(final, "unit", unit, reference)
+        receipt = await executor.execute(final, "integration", reference, reference)
+        assert receipt.stack["mode"] == "project" and receipt.stack["verifier"] is None
+        assert receipt.stack["passed"] == []
+        assert [s["role"] for s in receipt.stack["steps"]] == ["schema", "probe", "client"]
+        require_final_receipts(context, final, "candidate", executor.profile)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["command", "snapshot", "mode", "missing", "postgres", "verifier"])
+def test_stateless_final_gate_binds_project_checks(context, change, monkeypatch):
+    from work4me.profiles import ResolvedProfile, SuiteReceipt, SuiteRun, require_final_receipts
+    from work4me.stack_evidence import StackPolicy
+
+    inputs = context.claim.inputs
+    inputs["testProfile"] = STATELESS_PLAN.id
+    policy = StackPolicy(STATELESS_PLAN, ())
+    profile = ResolvedProfile(STATELESS_PLAN.id, "node", None, policy=policy)
+    run = SuiteRun("final", "candidate")
+    records = [SuiteReceipt(run, profile, suite, tuple(inputs[suite]), "now", 100, 0, "").record()
+               for suite in ("unit", "integration")]
+    evidence = {**policy.header("node", None), "passed": [],
+                "steps": [{"role": role, "exitCode": 0, "elapsedMs": 1} for role in ("probe", "client")]}
+    records[1]["stack"] = evidence
+    monkeypatch.setattr(context, "suite_receipts", lambda key: records)
+    require_final_receipts(context, run, "candidate", profile)
+    if change == "command":
+        records[1]["command"] = ["true"]
+    elif change == "snapshot":
+        from dataclasses import replace
+        context.claim = replace(context.claim, profile_snapshot=NOTES_PLAN.snapshot())
+    elif change == "missing":
+        del records[1]["stack"]
+    else:
+        evidence[change] = "independent"
+    with pytest.raises(AttemptFailure, match="mismatched"):
+        require_final_receipts(context, run, "candidate", profile)
