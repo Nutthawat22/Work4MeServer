@@ -31,6 +31,10 @@ CHECK_FIX_ROUNDS = 3
 TEST_BYPASS = True
 #: The longest one OpenCode session (an implementation turn or a review) may run.
 AGENT_TIMEOUT_S = 60 * 60
+#: The most output tokens one model step may produce; thinking counts. OpenCode's own cap of
+#: 32,000 can go to thinking alone, so the step ends before any edit. A model with a lower
+#: `limit.output` in the provider config keeps its own limit.
+OUTPUT_TOKEN_MAX = 128_000
 #: How much of a failed command's output goes back to the implementer.
 OUTPUT_LIMIT = 6000
 
@@ -139,6 +143,7 @@ def _agent_environment(edit: bool) -> dict[str, str]:
         "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",
         "OPENCODE_DISABLE_CLAUDE_CODE": "true",
         "OPENCODE_DISABLE_AUTOUPDATE": "true",
+        "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": str(OUTPUT_TOKEN_MAX),
         "OPENCODE_CONFIG_CONTENT": json.dumps({"permission": permission, "share": "disabled"}),
     }
 
@@ -219,6 +224,7 @@ class OpenCodeExecutor:
         )
         texts: list[str] = []
         provider_error = None
+        cut_short = False  # the last model step stopped at its output token limit
         for line in out.splitlines():
             try:
                 event = json.loads(line)
@@ -231,12 +237,19 @@ class OpenCodeExecutor:
                 provider_error = error.get("name") or "unknown provider error"
             if event.get("type") == "text":
                 texts.append(event.get("part", {}).get("text", ""))
+            if event.get("type") == "step_finish":
+                cut_short = event.get("part", {}).get("reason") == "length"
         response = "\n".join(texts).strip()
-        if code or provider_error or not response:
+        if code or provider_error or cut_short or not response:
             diagnostic = err.decode("utf-8", "replace").splitlines()
             if diagnostic and diagnostic[0].startswith("bwrap:"):
                 raise AttemptFailure("setup", diagnostic[0][:300], retryable=True)
-            reason = provider_error or f"exit status {code}, no completed response"
+            if provider_error:
+                reason = provider_error
+            elif cut_short:
+                reason = "the model reached its output token limit before it finished"
+            else:
+                reason = f"exit status {code}, no completed response"
             raise AttemptFailure("agent", f"OpenCode session failed ({reason})", retryable=True)
         return response
 
