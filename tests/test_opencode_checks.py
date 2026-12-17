@@ -6,7 +6,7 @@ from pathlib import Path
 
 from conftest import git, submit_request
 from work4me.config import load_settings
-from work4me.opencode import CHECK_FIX_ROUNDS, OpenCodeExecutor
+from work4me.opencode import CHECK_FIX_ROUNDS, OUTPUT_TOKEN_MAX, OpenCodeExecutor
 from work4me.protocol import parse_request, submit_fingerprint
 from work4me.runner import JobRunner
 from work4me.store import Store
@@ -394,6 +394,33 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
             assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2, AC-3; reviewer verdict rejected"
                     in messages)
             assert messages[-1].startswith("Failed (review, retryable): AC check failed after 3 review rounds")
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_a_step_cut_at_the_output_token_limit_fails_with_that_reason(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    limits = []
+
+    async def execution(*argv, timeout):
+        limits.append(argv[argv.index("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX") + 1])
+        # The model wrote a note, then its last step ended at the limit without an edit.
+        events = ({"type": "text", "part": {"text": "I will read the files first."}},
+                  {"type": "step_finish", "part": {"reason": "length"}})
+        return 0, "\n".join(json.dumps(event) for event in events).encode(), b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["state"] == "failed"
+            assert failed["error"]["kind"] == "agent"
+            assert "reached its output token limit" in failed["error"]["message"]
+            assert limits == [str(OUTPUT_TOKEN_MAX)]
         finally:
             job.store.close()
 
