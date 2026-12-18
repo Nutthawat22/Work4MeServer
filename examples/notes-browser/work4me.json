@@ -1,0 +1,5 @@
+{
+  "testProfile": "notes-browser-v1",
+  "unit": ["npm", "test"],
+  "integration": ["node", "--test", "--test-reporter=tap", "browser.test.js"]
+}

@@ -292,3 +292,31 @@ def test_runner_survives_database_errors(tmp_path):
         store.close()
 
     asyncio.run(main())
+
+
+def test_stack_admission_and_replay_after_profile_disabled(tmp_path):
+    fake = FakeGit()
+    store = Store(tmp_path / "state.db")
+
+    def service(enabled, tests=True):
+        return JobService(store, ChangeNotifier(), {"runner": "opencode", "orderBenchmark": enabled,
+                          "opencodeTests": tests}, resolve_repository=fake.resolve, verify_commit=fake.verify)
+
+    async def run():
+        request = submit("stack", testProfile="node-postgres")
+        for api, req in [(service(False), request), (service(True, False), request),
+                         (service(True), submit("other", testProfile="unknown")),
+                         (service(True), submit("env", testProfile="node-postgres", testEnvRef="billing"))]:
+            with pytest.raises(Work4MeError) as err:
+                await api.submit(req)
+            assert err.value.code == "invalid_request"
+            assert store.lookup_request(req.request_id) is None
+        assert not fake.resolved
+        ack = await service(True).submit(request)
+        replay = await service(False).submit(request)
+        assert replay["duplicate"] and ack["jobId"] == replay["jobId"] == "j1"
+
+    try:
+        asyncio.run(run())
+    finally:
+        store.close()

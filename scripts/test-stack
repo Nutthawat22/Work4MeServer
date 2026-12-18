@@ -1,0 +1,31 @@
+#!/bin/sh
+# Keep provider calls separate from the scripted Docker acceptance tests.
+set -eu
+cd "$(dirname "$0")/.."
+unset WORK4ME_LIVE_TEST WORK4ME_EXTERNAL_TEST WORK4ME_BROWSER_TEST
+case "$*" in
+    "") set -- node:22-bookworm-slim postgres:16-alpine ;;
+    --browser)
+        export WORK4ME_BROWSER_TEST=1
+        set -- node:22-bookworm-slim postgres:16-alpine work4me/chromium:node22-bookworm-v1 ;;
+    --external-live) export WORK4ME_EXTERNAL_TEST=1; set -- node:22-bookworm-slim ;;
+    *) echo "Usage: scripts/test-stack [--browser|--external-live]" >&2; exit 2 ;;
+esac
+for image do
+    docker image inspect "$image" >/dev/null || {
+        if [ "$image" = work4me/chromium:node22-bookworm-v1 ]; then
+            echo "Missing browser image. Run docker build -t $image docker/browser" >&2
+        else
+            echo "Missing local image. Run docker pull $image" >&2
+        fi
+        exit 1
+    }
+done
+if [ "${WORK4ME_BROWSER_TEST:-}" = 1 ]; then
+    exec uv run --locked pytest -q tests/test_catalog.py tests/test_profile_stack.py tests/test_stack_acp.py -k browser
+fi
+if [ "${WORK4ME_EXTERNAL_TEST:-}" = 1 ]; then
+    exec uv run --locked pytest -q -s tests/test_stack_acp.py::test_external_http_server
+fi
+export WORK4ME_DOCKER_TEST=1
+exec uv run --locked pytest -q tests/test_order_retry.py tests/test_stack.py tests/test_profile_stack.py tests/test_stack_repair.py tests/test_stack_acp.py -k 'not live_order_benchmark and not external_http_server'

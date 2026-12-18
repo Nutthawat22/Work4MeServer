@@ -1,0 +1,5 @@
+{
+  "testProfile": "static-site-v1",
+  "unit": ["node", "test/mime.test.js"],
+  "integration": ["node", "--test", "homepage.test.js"]
+}

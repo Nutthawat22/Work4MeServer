@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .catalog import Catalog, load_catalog
 from .errors import ConfigError
 
 RUNNERS = ("fixture", "git-fixture", "opencode")
@@ -37,6 +38,9 @@ _KNOWN_KEYS = frozenset(
         "WORK4ME_OPENCODE_AUTH",
         "WORK4ME_OPENCODE_CONFIG",
         "WORK4ME_NODE_IMAGE",
+        "WORK4ME_OPENCODE_TESTS",
+        "WORK4ME_ORDER_BENCHMARK",
+        "WORK4ME_PROFILE_DIR",
     }
 )
 # Selects the config file itself, so it is read from the environment only.
@@ -64,6 +68,9 @@ class Settings:
     opencode_auth: Path | None = None
     node_image: str = "node:22-bookworm-slim"
     opencode_config: dict[str, Any] | None = field(default=None, repr=False)
+    opencode_tests: bool = True
+    order_benchmark: Path | None = None
+    catalog: Catalog = field(default_factory=Catalog, repr=False)
 
     @property
     def database_path(self) -> Path:
@@ -103,6 +110,8 @@ class Settings:
             settings["fixtureStepDelay"] = self.fixture_step_delay
         if self.runner == "opencode":
             settings["nodeImage"] = self.node_image
+            settings["opencodeTests"] = self.opencode_tests
+            settings["orderBenchmark"] = self.order_benchmark is not None
         return settings
 
 
@@ -211,6 +220,32 @@ def load_bridge_settings(
     return BridgeSettings(path, _log_level(values))
 
 
+def _profile_settings(values: Mapping[str, str], *, include_benchmark: bool) -> tuple[Catalog, Path | None, bool]:
+    benchmark = _text(values, "WORK4ME_ORDER_BENCHMARK") if include_benchmark else None
+    order_benchmark = Path(benchmark).expanduser() if benchmark else None
+    if order_benchmark is not None:
+        if not order_benchmark.is_absolute():
+            raise ConfigError("WORK4ME_ORDER_BENCHMARK must be an absolute path")
+        for name in ("verify.mjs", "app/package.json", "app/package-lock.json"):
+            source = order_benchmark / name
+            if not source.is_file() or source.is_symlink():
+                raise ConfigError(f"WORK4ME_ORDER_BENCHMARK requires a regular {name}")
+
+    directory = _text(values, "WORK4ME_PROFILE_DIR")
+    catalog = load_catalog(Path(directory).expanduser() if directory else None, order_benchmark)
+    tests = _text(values, "WORK4ME_OPENCODE_TESTS") or "true"
+    if tests not in ("true", "false"):
+        raise ConfigError("WORK4ME_OPENCODE_TESTS must be true or false")
+    return catalog, order_benchmark, tests == "true"
+
+
+def load_profile_settings(config_path: Path | None) -> tuple[Catalog, bool]:
+    """Read only the settings needed by the profile checker, without opening model credentials."""
+    _, _, values = _read_values(os.environ, config_path)
+    catalog, _, tests = _profile_settings(values, include_benchmark=True)
+    return catalog, tests
+
+
 def load_settings(
     environ: Mapping[str, str] | None = None,
     config_path: Path | None = None,
@@ -244,6 +279,8 @@ def load_settings(
         if coding_model is None and opencode_config is not None:
             coding_model = opencode_config.get("model")
 
+    catalog, order_benchmark, tests = _profile_settings(values, include_benchmark=runner == "opencode")
+
     return Settings(
         config_path=path,
         config_loaded=loaded,
@@ -258,6 +295,9 @@ def load_settings(
         opencode_auth=auth_path,
         node_image=text("WORK4ME_NODE_IMAGE") or "node:22-bookworm-slim",
         opencode_config=opencode_config,
+        opencode_tests=tests,
+        order_benchmark=order_benchmark,
+        catalog=catalog,
     )
 
 

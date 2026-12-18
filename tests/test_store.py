@@ -69,6 +69,22 @@ def events(store: Store, job_no: int) -> list[dict]:
     return store.read_follow(job_no, 0, 1000)[0]
 
 
+def test_interrupted_repair_reuses_its_persisted_reservation(store):
+    create(store, "initial")
+    assert store.claim_next(SETTINGS).attempt == 1
+    store.save_test_candidate(1, 1, SHA, repaired=False)
+    assert store.dispatch_repair(1, 1, 1) == 1
+    assert store.reconcile_interrupted() == ["j1"]
+    retry = parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": "resume"})
+    store.accept_retry(retry, retry_fingerprint(retry))
+    assert store.claim_next(SETTINGS).attempt == 2
+    assert store.git_candidate(1) == SHA
+    assert store.dispatch_repair(1, 2, 1) == 1
+    store.save_test_candidate(1, 2, SHA, repaired=True)
+    assert store.dispatch_repair(1, 2, 1) is None
+    assert store.snapshot(1)["repairRoundsUsed"] == 1
+
+
 def test_create_job_is_atomic_and_idempotent(store):
     ack = create(store, "r1", planMd="# Plan ไทย")
     assert ack == {"type": "ack", "op": "submit", "requestId": "r1", "jobId": "j1", "attempt": 1, "state": "queued", "cursor": 1}
@@ -241,3 +257,35 @@ def test_unknown_failure_stage_does_not_abort_the_write(store):
     store.claim_next(SETTINGS)
     store.fail_attempt(1, 1, kind="setup", message="x", retryable=True, stage="testing")
     assert store.snapshot(1)["stage"] == "prepare"
+
+
+def test_v1_upgrade_preserves_jobs_and_scopes_receipts_to_attempt(tmp_path):
+    path = tmp_path / "state.db"
+    original = Store(path)
+    create(original, "legacy")
+    original.close()
+    db = sqlite3.connect(path)
+    with db:
+        db.execute("DROP TABLE suite_receipts")
+        db.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+    db.close()
+
+    upgraded = Store(path)
+    receipt = {"executionId": "run", "suite": "unit", "exitCode": 1}
+    try:
+        assert upgraded.claim_next(SETTINGS).job_id == "j1"
+        upgraded.record_receipt(1, 1, receipt)
+        with pytest.raises(sqlite3.IntegrityError):
+            upgraded.record_receipt(1, 1, {**receipt, "exitCode": 0})
+    finally:
+        upgraded.close()
+    reopened = Store(path)
+    try:
+        assert reopened.suite_receipts(1, 1, "run") == [receipt]
+        assert reopened.suite_receipts(1, 1, "other") == []
+        assert reopened.suite_receipts(1, 2, "run") == []
+        assert reopened.reconcile_interrupted() == ["j1"]
+        with pytest.raises(StaleAttempt):
+            reopened.record_receipt(1, 1, {**receipt, "suite": "integration"})
+    finally:
+        reopened.close()

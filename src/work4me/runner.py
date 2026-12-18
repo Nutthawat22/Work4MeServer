@@ -11,10 +11,12 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
+from .catalog import Plan
+from .errors import ConfigError
 from .git_delivery import GitDeliveryError, build_candidate, publish_candidate, publish_tested
 from .model import CHECKPOINTS, DOCUMENT_PATHS, STAGES, checkpoint_index
 from .store import Claim, StaleAttempt, Store
@@ -42,6 +44,7 @@ class AttemptContext:
     def __init__(self, store: Store, claim: Claim) -> None:
         self._store = store
         self.claim = claim
+        self.plan: Plan | None = None
         self.finished = False
 
     @property
@@ -73,11 +76,39 @@ class AttemptContext:
             self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, candidate)
         return candidate
 
+    def begin_stack(self, execution_id: str, engine: str, cleanup_order: Sequence[str] | None = None) -> str:
+        return self._store.begin_stack(self.claim.job_no, self.attempt, execution_id, engine, cleanup_order)
+
+    def pending_stacks(self) -> dict[str, str]:
+        return {token: engine for token, (engine, _) in self.pending_stack_records().items()}
+
+    def pending_stack_records(self) -> dict[str, tuple[str, list[str] | None]]:
+        return {token: record for token, record in self._store.pending_stack_records().items()
+                if f"-{self.job_id}-" in token}
+
+    def finish_stack(self, token: str) -> None:
+        self._store.finish_stack(token)
+
+    def record_receipt(self, receipt: dict[str, Any]) -> None:
+        self._store.record_receipt(self.claim.job_no, self.attempt, receipt)
+
+    def suite_receipts(self, execution_id: str) -> list[dict[str, Any]]:
+        return self._store.suite_receipts(self.claim.job_no, self.attempt, execution_id)
+
     def git_candidate(self) -> str | None:
         return self._store.git_candidate(self.claim.job_no)
 
     def record_git_candidate(self, commit: str) -> None:
         self._store.record_git_candidate(self.claim.job_no, self.claim.attempt, commit)
+
+    def save_test_candidate(self, commit: str, *, repaired: bool = False) -> None:
+        self._store.save_test_candidate(self.claim.job_no, self.claim.attempt, commit, repaired=repaired)
+
+    def dispatch_repair(self, limit: int) -> int | None:
+        return self._store.dispatch_repair(self.claim.job_no, self.claim.attempt, limit)
+
+    def repair_rounds_used(self) -> int:
+        return self._store.repair_rounds_used(self.claim.job_no)
 
     def reviewed_commit(self) -> str | None:
         return self._store.reviewed_commit(self.claim.job_no)
@@ -156,6 +187,14 @@ class JobRunner:
             if claim.admitted_runner != runner and "opencode" in (claim.admitted_runner, runner):
                 raise AttemptFailure("setup", f"Restart the daemon with the job's runner ({claim.admitted_runner})",
                                      retryable=True)
+            if claim.profile_snapshot is not None:
+                try:
+                    ctx.plan = self._store.catalog.recheck(
+                        claim.profile_snapshot, claim.inputs["testProfile"], claim.repository,
+                        tests=claim.settings.get("opencodeTests", False),
+                    )
+                except ConfigError as exc:
+                    raise AttemptFailure("profile", f"{exc}. Submit a new job", retryable=False) from exc
             execution = asyncio.create_task(self._executor.run(ctx), name=f"work4me-{claim.job_id}")
             self._current = (claim.job_no, execution)
             try:

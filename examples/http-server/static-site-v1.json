@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "static-site-v1",
+  "repositories": ["/srv/work4me/http-server/.git"],
+  "runtime": "node22-npm",
+  "services": [],
+  "applications": [
+    {
+      "id": "site",
+      "argv": ["npm", "start"],
+      "port": 8123,
+      "ready": {"httpPath": "/index.html", "status": 200}
+    }
+  ],
+  "client": {"target": "site"},
+  "verification": {"mode": "project"}
+}

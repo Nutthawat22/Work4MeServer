@@ -11,13 +11,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from .errors import JOB_NOT_FAILED, JOB_NOT_FOUND, NOT_RETRYABLE, Work4MeError
+from .catalog import Catalog
+from .errors import ConfigError, JOB_NOT_FAILED, JOB_NOT_FOUND, NOT_RETRYABLE, Work4MeError
 from .model import (
     CHECKPOINTS,
     COMPLETE,
@@ -34,7 +36,19 @@ from .model import (
 )
 from .protocol import RetryRequest, SubmitRequest, canonical_json, submit_inputs
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+_RECEIPTS = """
+CREATE TABLE suite_receipts (
+    job_no INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    execution_id TEXT NOT NULL,
+    suite TEXT NOT NULL CHECK (suite IN ('unit', 'integration')),
+    receipt_json TEXT NOT NULL,
+    PRIMARY KEY (job_no, attempt, execution_id, suite),
+    FOREIGN KEY (job_no, attempt) REFERENCES attempts (job_no, attempt)
+)
+"""
 
 
 def _in(values: tuple[str, ...]) -> str:
@@ -86,6 +100,7 @@ CREATE TABLE attempts (
     PRIMARY KEY (job_no, attempt)
 );
 CREATE INDEX attempts_by_state ON attempts (state);
+{_RECEIPTS};
 
 CREATE TABLE requests (
     request_id TEXT PRIMARY KEY,
@@ -144,6 +159,7 @@ class Claim:
     inputs: dict[str, Any]
     settings: dict[str, Any]
     admitted_runner: str | None = None
+    profile_snapshot: dict[str, Any] | None = None
 
     @property
     def job_id(self) -> str:
@@ -151,7 +167,8 @@ class Claim:
 
 
 class Store:
-    def __init__(self, path: Path, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(self, path: Path, on_change: Callable[[], None] | None = None, *, catalog: Catalog = Catalog()) -> None:
+        self.catalog = catalog
         self._on_change = on_change
         self._changed = False
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=True)
@@ -207,6 +224,10 @@ class Store:
                 return
             row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             version = int(row["value"]) if row else None
+            if version == 1:
+                db.execute(_RECEIPTS)
+                db.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+                return
             if version != SCHEMA_VERSION:
                 raise RuntimeError(f"unsupported state database schema version {version}; expected {SCHEMA_VERSION}")
 
@@ -279,6 +300,10 @@ class Store:
             if existing is not None:
                 return existing
             now = utc_now()
+            if settings.get("runner") == "opencode" and self.catalog.contains(req.test_profile):
+                plan = self.catalog.resolve(req.test_profile, repository, tests=settings.get("opencodeTests", False),
+                                            env_ref=req.test_env_ref)
+                settings = {**settings, "profileSnapshot": plan.snapshot()}
             inputs = submit_inputs(req, repository)
             inputs_json = canonical_json(inputs).decode("utf-8")
             cursor = db.execute(
@@ -333,7 +358,7 @@ class Store:
             )
             return ack
 
-    def accept_retry(self, req: RetryRequest, fingerprint: str) -> dict[str, Any] | RequestRecord:
+    def accept_retry(self, req: RetryRequest, fingerprint: str, *, tests_enabled: bool = True) -> dict[str, Any] | RequestRecord:
         """Create the next attempt for a retryable failed job and requeue it, atomically."""
         with self._write() as db:
             existing = self._request(db, req.request_id)
@@ -356,6 +381,13 @@ class Store:
                     jobId=req.job_id,
                     error=json.loads(job["error_json"]) if job["error_json"] else None,
                 )
+            pinned = json.loads(job["admission_settings_json"]).get("profileSnapshot")
+            if pinned is not None:
+                try:
+                    self.catalog.recheck(pinned, json.loads(job["inputs_json"])["testProfile"],
+                                         job["repository"], tests=tests_enabled)
+                except ConfigError as exc:
+                    raise Work4MeError(NOT_RETRYABLE, f"{exc}. Submit a new job", jobId=req.job_id) from exc
             now = utc_now()
             attempt = job["current_attempt"] + 1
             checkpoint = job["checkpoint"]
@@ -441,6 +473,7 @@ class Store:
                 inputs=json.loads(job["inputs_json"]),
                 settings=settings,
                 admitted_runner=json.loads(job["admission_settings_json"]).get("runner"),
+                profile_snapshot=json.loads(job["admission_settings_json"]).get("profileSnapshot"),
             )
 
     def _running_job(self, db: sqlite3.Connection, job_no: int, attempt: int) -> sqlite3.Row:
@@ -448,6 +481,68 @@ class Store:
         if job is None or job["state"] != RUNNING or job["current_attempt"] != attempt:
             raise StaleAttempt(f"{format_job_id(job_no)} attempt {attempt} is no longer running")
         return job
+
+    def begin_stack(self, job_no: int, attempt: int, execution_id: str, engine: str,
+                    cleanup_order: Sequence[str] | None = None) -> str:
+        """Journal ownership before the first Docker mutation, even if its reply is lost.
+
+        The cleanup order is persisted with the engine so that recovery never needs the
+        profile that created the stack. Without one, recovery uses the legacy order roles.
+        """
+        with self._write() as db:
+            self._running_job(db, job_no, attempt)
+            db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('stack_owner', ?)", (uuid4().hex,))
+            owner = db.execute("SELECT value FROM meta WHERE key = 'stack_owner'").fetchone()[0]
+            token = f"{owner}-j{job_no}-a{attempt}-{execution_id}"
+            value = engine if cleanup_order is None else json.dumps(
+                {"engine": engine, "cleanupOrder": list(cleanup_order)}, separators=(",", ":"))
+            db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (f"stack_pending:{token}", value))
+            return token
+
+    def pending_stacks(self) -> dict[str, str]:
+        """Map each unfinished ownership token to the Docker engine that created it."""
+        return {token: engine for token, (engine, _) in self.pending_stack_records().items()}
+
+    def pending_stack_records(self) -> dict[str, tuple[str, list[str] | None]]:
+        """Map each unfinished token to (engine, persisted cleanup order or None for legacy stacks).
+
+        A record that cannot be decoded keeps its raw value as the engine, so cleanup
+        fails closed on an engine mismatch instead of guessing resource names.
+        """
+        with self._read() as db:
+            rows = db.execute("SELECT key, value FROM meta WHERE key GLOB 'stack_pending:*'").fetchall()
+        records: dict[str, tuple[str, list[str] | None]] = {}
+        for row in rows:
+            token, value = row["key"].removeprefix("stack_pending:"), row["value"]
+            order = None
+            if value.startswith("{"):
+                try:
+                    data = json.loads(value)
+                    value, order = data["engine"], data["cleanupOrder"]
+                except (ValueError, KeyError, TypeError):
+                    order = []
+            records[token] = (value, order)
+        return records
+
+    def finish_stack(self, token: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM meta WHERE key = ?", (f"stack_pending:{token}",))
+
+    def record_receipt(self, job_no: int, attempt: int, receipt: dict[str, Any]) -> None:
+        with self._write() as db:
+            self._running_job(db, job_no, attempt)
+            db.execute(
+                "INSERT INTO suite_receipts (job_no, attempt, execution_id, suite, receipt_json) VALUES (?, ?, ?, ?, ?)",
+                (job_no, attempt, receipt["executionId"], receipt["suite"], json.dumps(receipt)),
+            )
+
+    def suite_receipts(self, job_no: int, attempt: int, execution_id: str) -> list[dict[str, Any]]:
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT receipt_json FROM suite_receipts WHERE job_no = ? AND attempt = ? AND execution_id = ?",
+                (job_no, attempt, execution_id),
+            )
+            return [json.loads(row["receipt_json"]) for row in rows]
 
     def git_candidate(self, job_no: int) -> str | None:
         with self._read() as db:
@@ -458,6 +553,34 @@ class Store:
         with self._write() as db:
             self._running_job(db, job_no, attempt)
             db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (f"git_candidate:{job_no}", commit))
+
+    def save_test_candidate(self, job_no: int, attempt: int, commit: str, *, repaired: bool) -> None:
+        with self._write() as db:
+            self._running_job(db, job_no, attempt)
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"git_candidate:{job_no}", commit))
+            if repaired:
+                db.execute("DELETE FROM meta WHERE key = ?", (f"repair_pending:{job_no}",))
+
+    def dispatch_repair(self, job_no: int, attempt: int, limit: int) -> int | None:
+        """Reserve a repair once. After interruption, redispatch that round on the saved tree."""
+        with self._write() as db:
+            job = self._running_job(db, job_no, attempt)
+            used = job["repair_rounds_used"]
+            key = f"repair_pending:{job_no}"
+            if db.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone():
+                return used
+            if used >= limit:
+                return None
+            round_no = used + 1
+            db.execute("UPDATE jobs SET repair_rounds_used = ? WHERE job_no = ?", (round_no, job_no))
+            db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, str(round_no)))
+            self._append_event(db, job_no, attempt=attempt, kind="progress",
+                               message=f"Reserved code repair turn {round_no} of {limit}")
+            return round_no
+
+    def repair_rounds_used(self, job_no: int) -> int:
+        with self._read() as db:
+            return db.execute("SELECT repair_rounds_used FROM jobs WHERE job_no = ?", (job_no,)).fetchone()[0]
 
     def reviewed_commit(self, job_no: int) -> str | None:
         """The reviewed commit already published on the job's branch, if any."""

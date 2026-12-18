@@ -371,3 +371,27 @@ def test_adapter_reports_the_socket_it_uses(workdir):
     stderr = proc.stderr.decode()
     assert f"HOME was {sandbox}" in stderr
     assert "using the work4me daemon at" in stderr and str(sandbox) not in stderr.split("daemon at")[1]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"testProfile": "invalid/profile"}, {"testProfile": "fixture"}, {"testProfile": "node-postgres", "integration": []},
+    {"testProfile": "node-postgres", "testEnvRef": "billing"},
+])
+def test_invalid_profile_override_does_not_fall_back(tmp_path, invalid):
+    _package(tmp_path, {"test": "node --test"})
+    data = {"unit": ["npm", "test"], "integration": ["npm", "run", "integration"], **invalid}
+    (tmp_path / "work4me.json").write_text(json.dumps(data))
+    with pytest.raises(Refusal, match="work4me.json"):
+        discover_checks(tmp_path)
+
+
+def test_profile_change_after_configure_blocks_submission(service, acp_clients, workdir, worktree):
+    client, _ = _adapter(service, acp_clients, workdir)
+    session, reply = _configure(client, worktree)
+    assert reply["result"]["checks"]["testProfile"] == "node-npm"
+    (worktree / "work4me.json").write_text(json.dumps({
+        "unit": ["npm", "test"], "integration": ["npm", "run", "build"], "testProfile": "node-postgres",
+    }))
+    _, result = _run(client, session)
+    assert result["outcome"] == "failed" and result["job_id"] is None
+    assert "changed since configure" in result["error"]

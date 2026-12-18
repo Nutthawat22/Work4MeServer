@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "notes-api-v1",
+  "repositories": ["/srv/work4me/notes/.git"],
+  "runtime": "node22-npm",
+  "services": [
+    {"id": "db", "type": "postgres16", "database": "notes"}
+  ],
+  "setup": [
+    {"id": "schema", "argv": ["npm", "run", "db:init"], "database": "db"}
+  ],
+  "applications": [
+    {
+      "id": "backend",
+      "argv": ["npm", "run", "serve"],
+      "database": "db",
+      "port": 8080,
+      "ready": {"httpPath": "/readyz", "status": 200}
+    }
+  ],
+  "client": {"target": "backend"},
+  "verification": {"mode": "project"},
+  "limits": {"readySeconds": 30, "setupSeconds": 60, "suiteSeconds": 230, "totalSeconds": 450}
+}

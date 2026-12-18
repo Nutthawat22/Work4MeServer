@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "id": "notes-browser-v1",
+  "repositories": ["/srv/work4me/notes-browser/.git"],
+  "runtime": "node22-npm",
+  "services": [{"id": "db", "type": "postgres16", "database": "notes"}],
+  "setup": [{"id": "schema", "argv": ["npm", "run", "db:init"], "database": "db"}],
+  "applications": [
+    {
+      "id": "web",
+      "argv": ["node", "web.js"],
+      "dependsOn": ["backend"],
+      "port": 9000,
+      "ready": {"httpPath": "/health", "status": 204}
+    },
+    {
+      "id": "backend",
+      "argv": ["npm", "run", "serve"],
+      "database": "db",
+      "port": 8080,
+      "ready": {"httpPath": "/readyz", "status": 200}
+    }
+  ],
+  "client": {"target": "web", "browser": "chromium"},
+  "verification": {"mode": "project"}
+}

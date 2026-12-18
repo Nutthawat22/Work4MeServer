@@ -1,0 +1,5 @@
+{
+  "testProfile": "notes-api-v1",
+  "unit": ["npm", "test"],
+  "integration": ["npm", "run", "test:http"]
+}

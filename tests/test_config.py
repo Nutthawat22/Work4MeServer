@@ -124,3 +124,26 @@ def test_invalid_opencode_config(tmp_path, content, message):
 def test_env_file_syntax_errors(line):
     with pytest.raises(ConfigError, match="work4me.env:2"):
         parse_env_file(f"# ok\n{line}\n", "work4me.env")
+
+
+def test_opencode_tests_default_and_override(tmp_path):
+    env = env_for(tmp_path, WORK4ME_RUNNER="opencode")
+    assert load_settings(env).job_settings()["opencodeTests"] is True
+    write_config(tmp_path, "WORK4ME_OPENCODE_TESTS=false\n")
+    assert load_settings(env).opencode_tests is False
+    assert load_settings({**env, "WORK4ME_OPENCODE_TESTS": "true"}).opencode_tests is True
+    with pytest.raises(ConfigError, match="WORK4ME_OPENCODE_TESTS"):
+        load_settings({**env, "WORK4ME_OPENCODE_TESTS": "maybe"})
+
+
+def test_order_benchmark_requires_a_trusted_absolute_fixture(tmp_path):
+    env = env_for(tmp_path, WORK4ME_RUNNER="opencode")
+    assert load_settings(env).job_settings()["orderBenchmark"] is False
+    for invalid in ("app", str(tmp_path)):
+        with pytest.raises(ConfigError, match="WORK4ME_ORDER_BENCHMARK"):
+            load_settings({**env, "WORK4ME_ORDER_BENCHMARK": invalid})
+    trusted = Path(__file__).resolve().parents[1] / "benchmarks" / "order-retry"
+    settings = load_settings({**env, "WORK4ME_ORDER_BENCHMARK": str(trusted)})
+    assert settings.order_benchmark == trusted
+    assert settings.job_settings()["orderBenchmark"] is True
+    assert str(trusted) not in str(settings.job_settings())
