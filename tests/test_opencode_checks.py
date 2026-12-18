@@ -278,7 +278,7 @@ def test_correcting_a_test_env_value_retries_without_a_repair(repo, workdir, mon
             assert failed["repairRoundsUsed"] == 0
             reviewed = failed["reviewedCommit"]
             assert git("rev-parse", "work4me/j1", cwd=repo.path) == reviewed
-            assert commands == []
+            assert commands == [settings.node_image]
 
             source.write_text("BILLING_MODE=sandbox\n")
             job.retry("retry-env")
@@ -513,6 +513,8 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
                                            specMd="# Specification\n- AC-1 Export\n- AC-2 Retry\n- AC-3 Undo\n"))
 
     async def execution(*argv, timeout):
+        if argv[0] == "docker":
+            return 0, b"sha256:image", b""
         edit, workspace, _ = _agent(argv)
         if edit:
             (workspace / "feature.ts").write_text("export const x = 1\n")
@@ -754,6 +756,8 @@ def test_a_step_cut_at_the_output_token_limit_fails_with_that_reason(repo, workd
     limits = []
 
     async def execution(*argv, timeout):
+        if argv[0] == "docker":
+            return 0, b"sha256:image", b""
         limits.append(argv[argv.index("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX") + 1])
         # The model wrote a note, then its last step ended at the limit without an edit.
         events = ({"type": "text", "part": {"text": "I will read the files first."}},
@@ -770,6 +774,57 @@ def test_a_step_cut_at_the_output_token_limit_fails_with_that_reason(repo, workd
             assert failed["error"]["kind"] == "agent"
             assert "reached its output token limit" in failed["error"]["message"]
             assert limits == [str(OUTPUT_TOKEN_MAX)]
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_first_use_pulls_missing_default_once(repo, workdir, monkeypatch):
+    _, settings = _setup(repo, workdir, monkeypatch)
+    calls = []
+
+    async def execution(*argv, timeout):
+        calls.append(argv[1])
+        assert argv[-1] == settings.node_image
+        if len(calls) == 1:
+            return 1, b"", b"Error response from daemon: No such image: node:22-bookworm-slim"
+        if argv[1] == "pull":
+            return 0, b"downloaded", b""
+        return 0, b"sha256:cached\n", b""
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+    executor = OpenCodeExecutor(settings)
+    assert asyncio.run(executor._image_id()) == "sha256:cached"
+    assert asyncio.run(executor._image_id()) == "sha256:cached"
+    assert calls == ["image", "pull", "image", "image"]
+
+
+@pytest.mark.parametrize("custom,diagnostic,expected", [
+    (False, b"permission denied", ["image"]),
+    (True, b"No such image", ["image"]),
+    (False, b"No such image", ["image", "pull"]),
+])
+def test_image_setup_failure_precedes_coding(repo, workdir, monkeypatch, custom, diagnostic, expected):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    if custom:
+        settings = replace(settings, node_image="private/local:test")
+    calls = []
+
+    async def execution(*argv, timeout):
+        calls.append(argv[1])
+        return 1, b"", diagnostic if argv[1] == "image" else b"registry unavailable"
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["error"]["kind"] == "setup"
+            assert calls == expected
+            detail = "registry unavailable" if "pull" in expected else diagnostic.decode()
+            assert detail in failed["error"]["message"]
         finally:
             job.store.close()
 

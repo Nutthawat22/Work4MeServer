@@ -42,12 +42,13 @@ for tool in opencode bwrap docker git; do
         missing=1
     fi
 done
-node_image="node:22-bookworm-slim"
-if command -v docker >/dev/null 2>&1 && docker image inspect "$node_image" >/dev/null 2>&1; then
-    printf '  ok       Docker image %s\n' "$node_image"
-else
-    printf '  missing  Docker image %s (docker pull %s)\n' "$node_image" "$node_image"
-    missing=1
+if command -v docker >/dev/null 2>&1; then
+    if docker info >/dev/null 2>&1; then
+        printf '  ok       Docker accessible. Work4Me pulls the default Node image on first use if missing.\n'
+    else
+        printf '  missing  Docker access (start Docker and check permissions with docker info)\n'
+        missing=1
+    fi
 fi
 
 printf '\nNext steps:\n'

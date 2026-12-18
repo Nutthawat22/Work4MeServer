@@ -53,6 +53,9 @@ _OPENCODE_CONFIG_KEYS = frozenset({
 })
 
 
+DEFAULT_NODE_IMAGE = "node:22-bookworm-slim"
+
+
 @dataclass(frozen=True)
 class Settings:
     config_path: Path
@@ -66,7 +69,7 @@ class Settings:
     fixture_step_delay: float
     log_level: str
     opencode_auth: Path | None = None
-    node_image: str = "node:22-bookworm-slim"
+    node_image: str = DEFAULT_NODE_IMAGE
     opencode_config: dict[str, Any] | None = field(default=None, repr=False)
     opencode_tests: bool = True
     order_benchmark: Path | None = None
@@ -293,7 +296,7 @@ def load_settings(
         fixture_step_delay=_float(text("WORK4ME_FIXTURE_STEP_DELAY"), "WORK4ME_FIXTURE_STEP_DELAY", default=0.05),
         log_level=log_level,
         opencode_auth=auth_path,
-        node_image=text("WORK4ME_NODE_IMAGE") or "node:22-bookworm-slim",
+        node_image=text("WORK4ME_NODE_IMAGE") or DEFAULT_NODE_IMAGE,
         opencode_config=opencode_config,
         opencode_tests=tests,
         order_benchmark=order_benchmark,

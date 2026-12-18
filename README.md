@@ -52,7 +52,7 @@ Neither fixture runner needs a model provider.
 
 ### Run with OpenCode
 
-The pilot needs OpenCode on the daemon's PATH and Bubblewrap. For the default testing path, start Docker and run `docker pull node:22-bookworm-slim` before submitting jobs. The installer creates these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`. Edit them to give your installation its own provider settings.
+The pilot needs OpenCode on the daemon's PATH and Bubblewrap. For the default testing path, start Docker. Before coding, Work4Me pulls `node:22-bookworm-slim` if missing and reuses the cached image on later jobs. For offline use, preload the image on the daemon host. The installer creates these files in `${XDG_CONFIG_HOME:-$HOME/.config}/work4me/`. Edit them to give your installation its own provider settings.
 
 `work4me.env`
 
@@ -99,7 +99,7 @@ By default, the OpenCode job runs in this order.
 
 The state folder keeps the last review for each attempt as `<jobId>-attempt-<n>-review.md`. If a retry has a recorded reviewed commit, it resumes from that commit. Each OpenCode session may run for up to 60 minutes.
 
-When testing is enabled, the Node/npm path uses a root `package.json` and `package-lock.json` and defaults to the local Docker image `node:22-bookworm-slim`. Set `WORK4ME_NODE_IMAGE` to use a different image. Work4Me synchronizes the lockfile as needed, installs locked dependencies with lifecycle scripts disabled, and runs both commands in offline containers. If npm reports a stale base lockfile, Work4Me regenerates it once before asking for code repairs. It retries lockfile generation and peer resolution failures during installation with `--legacy-peer-deps`.
+When testing is enabled, the Node/npm path uses a root `package.json` and `package-lock.json` and defaults to the local Docker image `node:22-bookworm-slim`. Set `WORK4ME_NODE_IMAGE` to use a different image. Custom images and stack profile images must already be available locally. Work4Me synchronizes the lockfile as needed, installs locked dependencies with lifecycle scripts disabled, and runs both commands in offline containers. If npm reports a stale base lockfile, Work4Me regenerates it once before asking for code repairs. It retries lockfile generation and peer resolution failures during installation with `--legacy-peer-deps`.
 
 For offline commands, a final failure is confirmed when the same suite fails twice with the same exit code and output. Different failures across clean runs require a retry. Failed checks and confirmed final-suite failures share a budget of five code repair turns per job. Each repair receives recent failures and diffs, and the next check runs the failing suite first. Work4Me stops after two turns with the same candidate and failure. Setup failures keep the candidate and budget for a retry. Read `repairRoundsUsed` in job status, the latest report in `<jobId>-attempt-<n>-checks.md`, and the job history in `<jobId>-check-history.md`. The reviewed commit stays on the branch until source repairs pass a read-only review and both final suites pass in fresh checkouts of the exact commit Work4Me delivers.
 

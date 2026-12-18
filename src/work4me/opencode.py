@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from .catalog import Plan
 from .check_integrity import require_preserved_checks
-from .config import Settings, parse_env_file
+from .config import DEFAULT_NODE_IMAGE, Settings, parse_env_file
 from .errors import ConfigError
 from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
 from .model import DOCUMENT_PATHS, checkpoint_index
@@ -571,10 +571,24 @@ class OpenCodeExecutor:
         return code, output[-OUTPUT_LIMIT:]
 
     async def _image_id(self) -> str:
-        code, image_id, _ = await _process("docker", "image", "inspect", "--format", "{{.Id}}",
-                                           "--", self._image, timeout=15)
-        if code:
-            raise AttemptFailure("setup", f"Node image {self._image} is unavailable locally", retryable=True)
+        async def inspect():
+            return await _process("docker", "image", "inspect", "--format", "{{.Id}}",
+                                  "--", self._image, timeout=15)
+
+        def failure(action: str, err: bytes) -> AttemptFailure:
+            detail = err.decode("utf-8", "replace").strip()[-500:] or "no Docker diagnostic"
+            return AttemptFailure("setup", f"Cannot {action} Node image {self._image}: {detail}",
+                                  retryable=True)
+
+        code, image_id, err = await inspect()
+        # Never send private/local image names to a registry automatically.
+        if code and self._image == DEFAULT_NODE_IMAGE and b"no such image" in err.lower():
+            code, _, err = await _process("docker", "pull", self._image, timeout=300)
+            if code:
+                raise failure("pull", err)
+            code, image_id, err = await inspect()
+        if code or not image_id.strip():
+            raise failure("inspect", err)
         return image_id.decode().strip()
 
     async def _install(self, dependencies: Path, image: str) -> tuple[int, str]:
@@ -713,6 +727,8 @@ class OpenCodeExecutor:
         try:
             with TemporaryDirectory(prefix="work4me-opencode-") as directory:
                 root = Path(directory)
+                if not self._test_bypass and plan is None:
+                    node_image = await self._image_id()
                 # 1. Implement and check acceptance criteria. 2. Commit the reviewed change to the branch.
                 reviewed = ctx.reviewed_commit()
                 if reviewed is None:
@@ -731,7 +747,7 @@ class OpenCodeExecutor:
                         suites = await self._stack_executor(ctx, root, plan)
                     else:
                         environment = self._test_environment(ref, root) if ref is not None else None
-                        suites = OfflineNodeExecutor(ctx, await self._image_id(), environment, self._docker)
+                        suites = OfflineNodeExecutor(ctx, node_image, environment, self._docker)
                     candidate, verified = await self._test_loop(ctx, root, reviewed, suites, checkpoint)
                     checkpoint("test", "tests_passed", f"Both commands passed on {candidate}")
                     result = "passed"
