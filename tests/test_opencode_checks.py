@@ -546,6 +546,7 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
     request = parse_request(submit_request(repo, "missing-acs", testProfile="node-npm", testEnvRef=None,
                                            unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
                                            specMd="# Specification\n- AC-1 Export\n- AC-2 Retry\n- AC-3 Undo\n"))
+    reviews = []
 
     async def execution(*argv, timeout):
         if argv[0] == "docker":
@@ -554,7 +555,9 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
         if edit:
             (workspace / "feature.ts").write_text("export const x = 1\n")
             return _text("Done")
-        return _text("AC-2 is missing when the export fails.\nThe header is fine.\n\nOther notes.\n"
+        reviews.append(argv)
+        return _text("AC-2 is missing when the export fails.\nThe header is fine.\n\n"
+                     f"Notes from round {len(reviews)}.\n"
                      "COVERED: AC-1\nVERDICT: REJECTED")
 
     monkeypatch.setattr("work4me.opencode._process", execution)
@@ -574,6 +577,11 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
             assert details["reviewerVerdict"] == "rejected"
             assert details["reviewFile"] == str(workdir / "j1-attempt-1-review.md")
             assert [r["missing"] for r in details["roundHistory"]] == [["AC-2", "AC-3"]] * 3
+            # Every round keeps its own review, and reviewFile holds the last one.
+            files = [Path(r["reviewFile"]) for r in details["roundHistory"]]
+            assert files == [workdir / f"j1-attempt-1-review-round-{n}.md" for n in (1, 2, 3)]
+            assert all(f"Notes from round {n}." in path.read_text() for n, path in enumerate(files, 1))
+            assert Path(details["reviewFile"]).read_text() == files[-1].read_text()
             messages = job.messages()
             assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2, AC-3; reviewer verdict rejected"
                     in messages)

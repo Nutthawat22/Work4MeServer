@@ -97,7 +97,7 @@ By default, the OpenCode job runs in this order.
 2. **Publish the reviewed change.** Work4Me publishes commit 1 to `work4me/<jobId>` with the implementation and the `.e2e/implement/` record. The result preserves the reviewer's verdict and report path in `reviewVerdict` and `reviewFile`.
 3. **Check, repair and deliver.** Run both commands on the staged tree. Send failures back to the coding agent, review source repairs and verify the candidate in fresh checkouts. Advance the branch only after both final suites pass.
 
-The state folder keeps the last review for each attempt as `<jobId>-attempt-<n>-review.md`. If a retry has a recorded reviewed commit, it resumes from that commit. Each OpenCode session may run for up to 60 minutes.
+The state folder keeps every review as `<jobId>-attempt-<n>-review-round-<r>.md`, and the last review of each attempt also as `<jobId>-attempt-<n>-review.md`. If a retry has a recorded reviewed commit, it resumes from that commit. Each OpenCode session may run for up to 60 minutes.
 
 When testing is enabled, the Node/npm path uses a root `package.json` and `package-lock.json` and defaults to the local Docker image `node:22-bookworm-slim`. Set `WORK4ME_NODE_IMAGE` to use a different image. Custom images and stack profile images must already be available locally. Work4Me synchronizes the lockfile as needed, installs locked dependencies with lifecycle scripts disabled, and runs both commands in offline containers. If npm reports a stale base lockfile, Work4Me regenerates it once before asking for code repairs. It retries lockfile generation and peer resolution failures during installation with `--legacy-peer-deps`.
 
@@ -230,7 +230,7 @@ Every reply payload arrives as an `agent_message_chunk`, and its text is one JSO
 
 The turn then ends with `stopReason: "end_turn"`. A `session/cancel` sent during `follow` ends the subscription and the turn ends with `cancelled`. The job keeps running.
 
-Each review round reports coverage through `follow`. On a terminal review failure, `error.message` summarizes the failure and `error.details` includes `missingCriteria`, `coveredCriteria`, `reviewerVerdict`, the lead `findings`, `reviewFile` and per-round `roundHistory`.
+Each review round reports coverage through `follow`. On a terminal review failure, `error.message` summarizes the failure and `error.details` includes `missingCriteria`, `coveredCriteria`, `reviewerVerdict`, the lead `findings`, `reviewFile` (the last review) and `roundHistory`, where each round names its own `reviewFile`.
 
 `follow` watches the job's current attempt. It ends after emitting that attempt's terminal event, even if another client's retry has already started the next attempt. In that case the final snapshot describes the watched attempt and carries `supersededByAttempt`. To watch the next attempt, follow again from the returned `cursor`.
 

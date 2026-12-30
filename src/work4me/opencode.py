@@ -300,6 +300,7 @@ class OpenCodeExecutor:
         uses_criteria = bool(required_criteria(claim.spec_md))
         history: list[dict[str, object]] = []
         for review_round in range(1, REVIEW_ROUNDS + 1):
+            round_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review-round-{review_round}.md"
             ctx.progress("implement", f"Implementation turn {review_round} with {self._coding_model}")
             correction = "Read /input/review.md and address the concrete findings in the current edits. " if review else ""
             await self._agent(session.profile, session.workspace, session.inputs, edit=True,
@@ -336,7 +337,8 @@ class OpenCodeExecutor:
             approved = not missing if uses_criteria else verdict == "approved"
             covered = covered_criteria(review)
             history.append({"round": review_round, "passed": approved, "reviewerVerdict": verdict,
-                            "covered": covered, "missing": missing if uses_criteria else []})
+                            "covered": covered, "missing": missing if uses_criteria else [],
+                            "reviewFile": str(round_file)})
             outcome = "passed" if approved else "failed"
             if uses_criteria:
                 ctx.progress("integrate", f"AC check round {review_round} of {REVIEW_ROUNDS} {outcome}: "
@@ -352,6 +354,7 @@ class OpenCodeExecutor:
                 review = (f"{review}\n\nWork4Me: the review covers every acceptance criterion, so the AC check "
                           "passed. Its other findings above are kept for a person to read.")
             (session.inputs / "review.md").write_text(review, encoding="utf-8")
+            round_file.write_text(review, encoding="utf-8")
             review_file.write_text(review, encoding="utf-8")
             if approved:
                 break
