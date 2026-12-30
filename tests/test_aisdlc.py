@@ -97,6 +97,22 @@ def test_uncovered_criteria():
     assert uncovered_criteria("no criteria", "COVERED: none") == []
 
 
+@pytest.mark.parametrize("line", [
+    "AC-15 [obsolete; reason: The requester accepts the risk]: Given isInUse is true, then the call fails.",
+    "- **AC-15** [obsolete]: Given isInUse is true, then the call fails.",
+    "- **AC-15 [obsolete; reason: dropped]** Given isInUse is true, then the call fails.",
+])
+def test_an_obsolete_criterion_is_never_uncovered(line):
+    spec = f"- AC-1 a\n{line}\n- AC-16 replaces AC-15\n"
+    assert uncovered_criteria(spec, "COVERED: AC-1, AC-16") == []
+    assert uncovered_criteria(spec, "COVERED: none") == ["AC-1", "AC-16"]
+
+
+def test_obsolete_must_follow_the_criterion_id():
+    spec = "- AC-1 mark the record [obsolete]\n- AC-2\n[obsolete notes]\n"
+    assert uncovered_criteria(spec, "COVERED: none") == ["AC-1", "AC-2"]
+
+
 def test_record_uses_the_code_manifest_coverage_shape(tmp_path):
     checks = Checks(["npm", "test"], ["npm", "run", "build"], "package.json")
     job = Job("s1", Config(tmp_path, "commit", "ai/T-1", "T-1", None, False, checks), job_id="j1")

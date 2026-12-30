@@ -46,6 +46,8 @@ _CONTAINER_FAILURES = (124, 125, 126, 127, 137)
 
 
 _CRITERION = re.compile(r"\bAC-[0-9]{1,4}\b")
+#: A cancelled criterion, as in `AC-15 [obsolete; reason: ...]` or `**AC-15** [obsolete]`.
+_OBSOLETE = re.compile(r"\b(AC-[0-9]{1,4})\b\**[ \t]*\[obsolete\b")
 
 
 def covered_criteria(review: str) -> list[str]:
@@ -68,10 +70,30 @@ def review_excerpt(review: str, limit: int = 400) -> str:
     return paragraph if len(paragraph) <= limit else paragraph[:limit - 1].rstrip() + "…"
 
 
+def obsolete_criteria(spec: str) -> list[str]:
+    """AC IDs the specification marks `[obsolete`, in specification order. They are cancelled wherever they appear."""
+    return list(dict.fromkeys(_OBSOLETE.findall(spec)))
+
+
+def required_criteria(spec: str) -> list[str]:
+    """AC IDs the specification names and has not cancelled, in specification order."""
+    obsolete = obsolete_criteria(spec)
+    return [criterion for criterion in dict.fromkeys(_CRITERION.findall(spec)) if criterion not in obsolete]
+
+
 def uncovered_criteria(spec: str, review: str) -> list[str]:
-    """AC IDs the specification names that the review's `COVERED:` line does not, in specification order."""
+    """Required AC IDs that the review's `COVERED:` line does not name, in specification order."""
     covered = set(covered_criteria(review))
-    return [criterion for criterion in dict.fromkeys(_CRITERION.findall(spec)) if criterion not in covered]
+    return [criterion for criterion in required_criteria(spec) if criterion not in covered]
+
+
+def _scope_note(spec: str) -> str:
+    """Tells a reviewer which criteria are cancelled. Empty when there are none."""
+    obsolete = obsolete_criteria(spec)
+    if not obsolete:
+        return ""
+    return (f"These acceptance criteria are obsolete and out of scope: {', '.join(obsolete)}. Do not require them, "
+            "do not report them as missing, and leave them out of any COVERED: line. ")
 
 
 async def _checkout(claim: Claim, commit: str, workspace: Path) -> Claim:
@@ -275,7 +297,7 @@ class OpenCodeExecutor:
         review_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
         unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
         review = ""
-        uses_criteria = bool(_CRITERION.search(claim.spec_md))
+        uses_criteria = bool(required_criteria(claim.spec_md))
         history: list[dict[str, object]] = []
         for review_round in range(1, REVIEW_ROUNDS + 1):
             ctx.progress("implement", f"Implementation turn {review_round} with {self._coding_model}")
@@ -296,6 +318,7 @@ class OpenCodeExecutor:
                     "and /input/spec.md. Read the checkout for context as needed. Identify correctness issues "
                     "and explain requirement coverage. Check for removed, disabled or weakened tests and no-op "
                     "replacements of required scripts. Review only concrete mismatches or regressions. "
+                    + _scope_note(claim.spec_md) +
                     f"After your approval, Work4Me regenerates package-lock.json from package.json and runs "
                     f"`{unit}` and `{integration}` itself, so do not judge the lock file or whether those commands "
                     "pass. Before the verdict, write one line that starts with COVERED: and lists the acceptance "
@@ -321,7 +344,7 @@ class OpenCodeExecutor:
                                           f"missing {', '.join(missing) or 'none'}; reviewer verdict {verdict}")
             else:
                 ctx.progress("integrate", f"Review round {review_round} of {REVIEW_ROUNDS} {outcome}: "
-                                          f"reviewer verdict {verdict} (the specification names no AC IDs)")
+                                          f"reviewer verdict {verdict} (the specification names no active AC IDs)")
             if missing and verdict == "approved":
                 review = (f"{review}\n\nWork4Me: this approval leaves {', '.join(missing)} uncovered. "
                           "Implement every acceptance criterion in /input/spec.md.\nVERDICT: REJECTED")
@@ -339,7 +362,7 @@ class OpenCodeExecutor:
                            f"(covered: {', '.join(covered) or 'none'})")
             else:
                 message = (f"Review rejected the candidate after {REVIEW_ROUNDS} rounds "
-                           "(the specification names no AC IDs, so the reviewer's verdict decides)")
+                           "(the specification names no active AC IDs, so the reviewer's verdict decides)")
             if findings:
                 message += f". Reviewer: {findings.rstrip('.')}"
             message += f". Full review: {review_file}"
@@ -472,7 +495,8 @@ class OpenCodeExecutor:
                     "Review /input/repair.diff for regressions against /input/plan.md and /input/spec.md. "
                     "Use /input/changes.diff for the full diff and /input/review.md for the original review. "
                     "Check that every acceptance criterion is still covered and that no test was weakened or "
-                    "disabled. Report concrete problems and end with exactly VERDICT: APPROVED or VERDICT: REJECTED."
+                    "disabled. " + _scope_note(ctx.claim.spec_md) +
+                    "Report concrete problems and end with exactly VERDICT: APPROVED or VERDICT: REJECTED."
                 ),
             )
             if review.splitlines()[-1].strip() != "VERDICT: APPROVED":

@@ -475,6 +475,41 @@ def test_ac_check_passes_when_every_ac_is_covered_even_if_the_reviewer_rejects(r
     asyncio.run(run())
 
 
+def test_a_cancelled_ac_does_not_block_the_ac_check(repo, workdir, monkeypatch):
+    _, settings = _setup(repo, workdir, monkeypatch)
+    request = parse_request(submit_request(repo, "cancelled-ac", testProfile="node-npm", testEnvRef=None,
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
+                                           specMd="# Specification\n- AC-1 Export\n- AC-15 [obsolete; reason: The "
+                                                  "requester accepts it]: Given isInUse\n- AC-2 Undo, as AC-15 did\n"))
+    settings = replace(settings, opencode_tests=False)
+    prompts = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, _ = _agent(argv)
+        if edit:
+            (workspace / "feature.ts").write_text(f"turn {len(prompts)}\n")
+            return _text("Done")
+        prompts.append(argv[-1])
+        return _text("AC-2 is missing.\nCOVERED: AC-1\nVERDICT: REJECTED" if len(prompts) == 1
+                     else "Good.\nCOVERED: AC-1, AC-2\nVERDICT: APPROVED")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert final["result"]["acCoverage"] == ["AC-1", "AC-2"]
+            assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2; reviewer verdict rejected"
+                    in job.messages())
+            assert all("obsolete and out of scope: AC-15." in prompt for prompt in prompts)
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
 def test_a_spec_without_ac_ids_still_needs_the_reviewers_approval(repo, workdir, monkeypatch):
     request, settings = _setup(repo, workdir, monkeypatch)
     request = parse_request(submit_request(repo, "no-acs", testProfile="node-npm", testEnvRef=None,
