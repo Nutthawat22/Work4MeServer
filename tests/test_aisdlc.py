@@ -14,7 +14,7 @@ from conftest import Repo, follow, git, status
 
 from work4me.aisdlc import Refusal, discover_checks, split_request, task_title
 from work4me.aisdlc import AiSdlcBridge, Base, Checks, Config, Job
-from work4me.opencode import covered_criteria, uncovered_criteria
+from work4me.opencode import covered_criteria, track_findings, uncovered_criteria
 
 CONFIGURE = "_work4me/session/configure"  # the ACP SDK adds the leading underscore on the wire
 STATUS = "_work4me/job/status"
@@ -113,6 +113,38 @@ def test_an_obsolete_criterion_is_never_uncovered(line):
 def test_obsolete_must_follow_the_criterion_id():
     spec = "- AC-1 mark the record [obsolete]\n- AC-2\n[obsolete notes]\n"
     assert uncovered_criteria(spec, "COVERED: none") == ["AC-1", "AC-2"]
+
+
+def test_only_data_loss_or_an_active_criterion_blocks():
+    spec = "- AC-1 a\n- AC-15 [obsolete]: b\n"
+    review = """The change is close.
+BLOCKING [data loss]: Saving twice drops the first row.
+- **BLOCKING [AC-1]**: The export is empty.
+2. BLOCKING: The reviewer forgot the tag.
+BLOCKING [AC-15]: The cancelled behaviour is gone.
+BLOCKING [style]: The name is unclear.
+BLOCKING: none
+NOTE: The old importer already had this bug.
+COVERED: AC-1
+VERDICT: REJECTED"""
+    findings, notes = track_findings(spec, review, [])
+    assert findings == [
+        {"id": "F1", "text": "[data loss] Saving twice drops the first row.", "status": "open"},
+        {"id": "F2", "text": "[AC-1] The export is empty.", "status": "open"},
+        {"id": "F3", "text": "The reviewer forgot the tag.", "status": "open"},
+    ]
+    assert notes == ["[AC-15] The cancelled behaviour is gone.", "[style] The name is unclear.",
+                     "The old importer already had this bug."]
+
+
+def test_every_earlier_finding_is_fixed_or_not_fixed():
+    earlier = [{"id": f"F{n}", "text": f"finding {n}", "status": status}
+               for n, status in enumerate(("open", "not fixed", "open", "fixed", "fixed"), 1)]
+    review = "F1: FIXED\n- **F2**: not fixed, see save()\nF5: NOT FIXED\nBLOCKING [AC-1]: New.\nVERDICT: REJECTED"
+    findings, _ = track_findings("AC-1 a", review, earlier)
+    # F3 has no answer, so it stays open. F4 was fixed before and F5 came back.
+    assert [(f["id"], f["status"]) for f in findings] == [
+        ("F1", "fixed"), ("F2", "not fixed"), ("F3", "not fixed"), ("F4", "fixed"), ("F5", "not fixed"), ("F6", "open")]
 
 
 def test_record_uses_the_code_manifest_coverage_shape(tmp_path):

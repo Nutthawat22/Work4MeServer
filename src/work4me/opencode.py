@@ -57,6 +57,12 @@ _CONTAINER_FAILURES = (124, 125, 126, 127, 137)
 _CRITERION = re.compile(r"\bAC-[0-9]{1,4}\b")
 #: A cancelled criterion, as in `AC-15 [obsolete; reason: ...]` or `**AC-15** [obsolete]`.
 _OBSOLETE = re.compile(r"\b(AC-[0-9]{1,4})\b\**[ \t]*\[obsolete\b")
+# The lines a review reports problems with, after an optional list marker.
+_ITEM = r"^\W*(?:[0-9]+[.)]\W*)?"
+_BLOCKING = re.compile(_ITEM + r"BLOCKING\s*(?:\[([^\]]*)\]\s*:?|:)\s*(.*)", re.I)
+_NOTE = re.compile(_ITEM + r"NOTE\s*:\s*(.+)", re.I)
+_ANSWER = re.compile(_ITEM + r"(F[0-9]+)\b[^:]*:\s*(NOT\s+FIXED|FIXED)\b", re.I)
+_DATA_LOSS = re.compile(r"data[ -]?loss", re.I)
 
 
 def covered_criteria(review: str) -> list[str]:
@@ -94,6 +100,39 @@ def uncovered_criteria(spec: str, review: str) -> list[str]:
     """Required AC IDs that the review's `COVERED:` line does not name, in specification order."""
     covered = set(covered_criteria(review))
     return [criterion for criterion in required_criteria(spec) if criterion not in covered]
+
+
+def track_findings(spec: str, review: str, findings: list[dict[str, str]]) -> tuple[list[dict[str, str]], list[str]]:
+    """The blocking findings after `review`, and the notes it adds.
+
+    An earlier finding is `fixed` or `not fixed` as the review says; without an answer an open one
+    is `not fixed`. A new finding is `open`. It blocks when its tag names data loss or a required
+    criterion, or when it has no tag; any other tag makes it a note.
+    """
+    answers: dict[str, str] = {}
+    added: list[str] = []
+    notes: list[str] = []
+    required = required_criteria(spec)
+    for line in review.replace("**", "").splitlines():
+        if answer := _ANSWER.match(line):
+            answers[answer[1].upper()] = "fixed" if answer[2].upper() == "FIXED" else "not fixed"
+        elif note := _NOTE.match(line):
+            notes.append(note[1].strip())
+        elif blocking := _BLOCKING.match(line):
+            tag, text = blocking[1], blocking[2].strip()
+            if text.rstrip(".").lower() == "none":
+                continue
+            blocks = tag is None or _DATA_LOSS.search(tag) or set(_CRITERION.findall(tag)) & set(required)
+            (added if blocks else notes).append(text if tag is None else f"[{tag}] {text}")
+    tracked = [{**finding, "status": answers.get(
+        finding["id"], "fixed" if finding["status"] == "fixed" else "not fixed")} for finding in findings]
+    tracked += [{"id": f"F{number}", "text": text, "status": "open"}
+                for number, text in enumerate(added, len(findings) + 1)]
+    return tracked, notes
+
+
+def _open(findings: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [finding for finding in findings if finding["status"] != "fixed"]
 
 
 def _scope_note(spec: str) -> str:
@@ -270,6 +309,42 @@ class OpenCodeExecutor:
             + correction + "Finish with a short summary of the files you changed."
         )
 
+    def _review_prompt(self, claim: Claim, findings: list[dict[str, str]], first: bool) -> str:
+        unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
+        prompt = (
+            "Review the actual staged change in /input/changes.diff against /input/plan.md "
+            "and /input/spec.md. Read the checkout for context as needed. "
+        )
+        if unresolved := _open(findings):
+            ids = ", ".join(finding["id"] for finding in unresolved)
+            prompt += (
+                f"The previous review in /input/review.md left these blocking findings open: {ids}. Check each one "
+                "in the code first, and begin your answer with one line for each: its ID, a colon, and exactly "
+                "FIXED or NOT FIXED, such as F1: FIXED. Do not report them again as new findings. "
+            )
+        if not first:
+            prompt += (
+                "/input/latest.diff holds only what changed since the previous review in /input/review.md. Look for "
+                "new problems mainly there, and do not repeat earlier notes. "
+            )
+        return prompt + (
+            "Identify correctness issues "
+            "and explain requirement coverage. Check for removed, disabled or weakened tests and no-op "
+            "replacements of required scripts. Review only concrete mismatches or regressions. "
+            "Report each new problem on one line of its own. Start the line with BLOCKING [data loss]: or "
+            "BLOCKING [AC-n]: only if the change loses data, or breaks that acceptance criterion in normal use. "
+            "Start it with NOTE: for everything else, including a bug that was there before the change. "
+            + _scope_note(claim.spec_md) +
+            f"After your approval, Work4Me regenerates package-lock.json from package.json and runs "
+            f"`{unit}` and `{integration}` itself, so do not judge the lock file or whether those commands "
+            "pass. Before the verdict, write one line that starts with COVERED: and lists the acceptance "
+            "criterion IDs from the specification (such as AC-1, AC-2) that the staged change implements, "
+            "or COVERED: none. Reject the change if a blocking finding is open or if any acceptance criterion in "
+            "the specification is not implemented, and name each missing one. Do not reject it for notes. "
+            "Use plain text for the verdict, with a final line of "
+            "exactly VERDICT: APPROVED or VERDICT: REJECTED."
+        )
+
     async def _session(self, ctx: AttemptContext, root: Path, commit: str, name: str) -> _Session:
         """An isolated checkout of `commit` with the job's inputs and an OpenCode profile."""
         claim = ctx.claim
@@ -293,21 +368,23 @@ class OpenCodeExecutor:
         return _Session(local, workspace, inputs, profile)
 
     async def _review_loop(self, ctx: AttemptContext, root: Path) -> str:
-        """Implement and review until the review approves every acceptance criterion.
+        """Implement and review until every acceptance criterion is covered and no blocking finding is open.
 
         Every round is saved in the repository until the job is delivered. A retry continues from
         the job's last saved round, and a job submitted with `resumeReview` from any job's.
 
         Publishes the reviewed commit on the job's branch and returns it. No check runs
-        here: testing starts only after the review has approved every criterion.
+        here: testing starts only after the review has passed.
         """
         claim = ctx.claim
         start = claim.base_commit
         review = ""
+        findings: list[dict[str, str]] = []
+        notes: list[str] = []
         saved = await load_round(claim)
         if saved and (claim.inputs.get("resumeReview") or (claim.attempt > 1 and saved[1]["jobId"] == claim.job_id)):
             start, record = saved
-            review = record["review"]
+            review, findings, notes = record["review"], record["findings"], record["notes"]
             ctx.progress("prepare", f"Continuing from the code and review {record['jobId']} saved at {start}")
         else:
             ctx.progress("prepare", "Opening an isolated checkout at the submitted commit")
@@ -317,14 +394,14 @@ class OpenCodeExecutor:
         if checkpoint_index(claim.resume_checkpoint) < checkpoint_index("plan_recorded"):
             ctx.checkpoint("plan", "plan_recorded", "Prepared the submitted plan and specification")
         review_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
-        unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
         uses_criteria = bool(required_criteria(claim.spec_md))
         history: list[dict[str, object]] = []
         for review_round in range(1, REVIEW_ROUNDS + 1):
             round_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review-round-{review_round}.md"
             ctx.progress("implement", f"Implementation turn {review_round} with {self._coding_model}")
             correction = ("The checkout already holds edits for this change. Read /input/review.md and address the "
-                          "concrete findings in them. ") if review else ""
+                          "concrete findings in them, open blocking findings first. Leave its notes alone. "
+                          ) if review else ""
             await self._agent(session.profile, session.workspace, session.inputs, edit=True,
                               prompt=self._implement_prompt(correction))
             await delivery_git(session.location, session.worktree, "add", "-A", "--", ":/")
@@ -332,79 +409,87 @@ class OpenCodeExecutor:
             if not diff:
                 raise AttemptFailure("agent", "OpenCode finished without a source change", retryable=True, stage="implement")
             (session.inputs / "changes.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
+            if review_round > 1:
+                latest = await self._staged_diff(session.location, session.worktree, tree)
+                (session.inputs / "latest.diff").write_text(latest, encoding="utf-8", errors="surrogateescape")
             ctx.progress("integrate", f"Checking acceptance criteria: review round {review_round} of {REVIEW_ROUNDS} "
                                       f"with {self._review_model}")
             review = await self._agent(
                 session.profile, session.workspace, session.inputs, edit=False,
-                prompt=(
-                    "Review the actual staged change in /input/changes.diff against /input/plan.md "
-                    "and /input/spec.md. Read the checkout for context as needed. Identify correctness issues "
-                    "and explain requirement coverage. Check for removed, disabled or weakened tests and no-op "
-                    "replacements of required scripts. Review only concrete mismatches or regressions. "
-                    + _scope_note(claim.spec_md) +
-                    f"After your approval, Work4Me regenerates package-lock.json from package.json and runs "
-                    f"`{unit}` and `{integration}` itself, so do not judge the lock file or whether those commands "
-                    "pass. Before the verdict, write one line that starts with COVERED: and lists the acceptance "
-                    "criterion IDs from the specification (such as AC-1, AC-2) that the staged change implements, "
-                    "or COVERED: none. Reject the change if any acceptance criterion in the specification is not "
-                    "implemented, and name each missing one. Use plain text for the verdict, with a final line of "
-                    "exactly VERDICT: APPROVED or VERDICT: REJECTED."
-                ),
+                prompt=self._review_prompt(claim, findings, review_round == 1),
             )
             verdict = "approved" if review.strip().splitlines()[-1].strip() == "VERDICT: APPROVED" else "rejected"
             missing = uncovered_criteria(claim.spec_md, review)
             # Work4Me, not the reviewer's verdict, decides the AC check: it passes when the review
             # names every acceptance criterion in the specification as covered. A specification
-            # without AC IDs falls back to the verdict.
-            approved = not missing if uses_criteria else verdict == "approved"
-            covered = covered_criteria(review)
+            # without AC IDs falls back to the verdict. An open blocking finding fails either one.
+            accepted = not missing if uses_criteria else verdict == "approved"
+            covered = [c for c in covered_criteria(review) if c not in obsolete_criteria(claim.spec_md)]
+            findings, new_notes = track_findings(claim.spec_md, review, findings)
+            notes = list(dict.fromkeys([*notes, *new_notes]))
+            unresolved = _open(findings)
+            approved = accepted and not unresolved
             history.append({"round": review_round, "passed": approved, "reviewerVerdict": verdict,
                             "covered": covered, "missing": missing if uses_criteria else [],
-                            "reviewFile": str(round_file)})
+                            "findings": findings, "notes": new_notes, "reviewFile": str(round_file)})
             outcome = "passed" if approved else "failed"
+            still_open = f"; open findings {', '.join(f['id'] for f in unresolved)}" if unresolved else ""
             if uses_criteria:
                 ctx.progress("integrate", f"AC check round {review_round} of {REVIEW_ROUNDS} {outcome}: "
                                           f"covered {', '.join(covered) or 'none'}; "
-                                          f"missing {', '.join(missing) or 'none'}; reviewer verdict {verdict}")
+                                          f"missing {', '.join(missing) or 'none'}; reviewer verdict {verdict}{still_open}")
             else:
                 ctx.progress("integrate", f"Review round {review_round} of {REVIEW_ROUNDS} {outcome}: "
-                                          f"reviewer verdict {verdict} (the specification names no active AC IDs)")
+                                          f"reviewer verdict {verdict} (the specification names no active AC IDs)"
+                                          f"{still_open}")
             if missing and verdict == "approved":
                 review = (f"{review}\n\nWork4Me: this approval leaves {', '.join(missing)} uncovered. "
                           "Implement every acceptance criterion in /input/spec.md.\nVERDICT: REJECTED")
             elif approved and verdict == "rejected":
                 review = (f"{review}\n\nWork4Me: the review covers every acceptance criterion, so the AC check "
                           "passed. Its other findings above are kept for a person to read.")
+            if findings:
+                review += "\n\n## Blocking findings\n\n" + "\n".join(
+                    f"- {f['id']} ({f['status']}): {f['text']}" for f in findings)
+            if notes:
+                review += "\n\n## Notes that do not block\n\n" + "\n".join(f"- {note}" for note in notes)
             (session.inputs / "review.md").write_text(review, encoding="utf-8")
             round_file.write_text(review, encoding="utf-8")
             review_file.write_text(review, encoding="utf-8")
             tree = (await delivery_git(session.location, session.worktree, "write-tree")).strip()
-            await save_round(claim, session.local, tree, {"jobId": claim.job_id, "review": review})
+            await save_round(claim, session.local, tree, {
+                "jobId": claim.job_id, "review": review, "findings": findings, "notes": notes,
+            })
             if approved:
                 break
         else:
-            findings = review_excerpt(review)
-            if uses_criteria:
+            lead = review_excerpt("; ".join(f"{f['id']} {f['text']}" for f in unresolved) or review)
+            if accepted:
+                message = f"Review failed after {REVIEW_ROUNDS} rounds: blocking findings are still open"
+            elif uses_criteria:
                 message = (f"AC check failed after {REVIEW_ROUNDS} review rounds: {', '.join(missing)} not covered "
                            f"(covered: {', '.join(covered) or 'none'})")
             else:
                 message = (f"Review rejected the candidate after {REVIEW_ROUNDS} rounds "
                            "(the specification names no active AC IDs, so the reviewer's verdict decides)")
-            if findings:
-                message += f". Reviewer: {findings.rstrip('.')}"
+            if lead:
+                message += f". Reviewer: {lead.rstrip('.')}"
             message += f". Full review: {review_file}"
             raise AttemptFailure("review", message, retryable=True, details={
-                "check": "acceptance_criteria" if uses_criteria else "review_verdict",
+                "check": ("blocking_findings" if accepted else
+                          "acceptance_criteria" if uses_criteria else "review_verdict"),
                 "rounds": REVIEW_ROUNDS,
                 "missingCriteria": missing if uses_criteria else [],
                 "coveredCriteria": covered,
                 "reviewerVerdict": verdict,
-                "findings": findings,
+                "findings": lead,
+                "openFindings": unresolved,
+                "notes": notes,
                 "reviewFile": str(review_file),
                 "roundHistory": history,
             })
         (self._state_dir / f"{claim.job_id}-coverage.json").write_text(
-            json.dumps({"covered": covered_criteria(review), "verdict": verdict}), encoding="utf-8"
+            json.dumps({"covered": covered, "verdict": verdict}), encoding="utf-8"
         )
         reviewed = await commit_candidate(session.local, index=Path(session.local.repository) / "index",
                                           title="Work4Me reviewed implementation", review=review[:12000])

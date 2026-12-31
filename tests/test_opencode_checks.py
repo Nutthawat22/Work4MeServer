@@ -494,7 +494,7 @@ def test_a_cancelled_ac_does_not_block_the_ac_check(repo, workdir, monkeypatch):
             return _text("Done")
         prompts.append(argv[-1])
         return _text("AC-2 is missing.\nCOVERED: AC-1\nVERDICT: REJECTED" if len(prompts) == 1
-                     else "Good.\nCOVERED: AC-1, AC-2\nVERDICT: APPROVED")
+                     else "Good.\nCOVERED: AC-1, AC-15, AC-2\nVERDICT: APPROVED")
 
     monkeypatch.setattr("work4me.opencode._process", execution)
 
@@ -640,6 +640,70 @@ def test_a_retry_after_a_failed_review_continues_from_the_last_round(repo, workd
             assert git("rev-parse", f"{final['result']['reviewedCommit']}^", cwd=repo.path) == repo.sha
             assert f"Continuing from the code and review j1 saved at {saved}" in job.messages()
             assert _saved_rounds(repo) == []
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_open_blocking_findings_fail_the_review_until_they_are_fixed(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    settings = replace(settings, opencode_tests=False)
+    covered = "\nCOVERED: AC-1\nVERDICT: "
+    answers = [
+        "BLOCKING [data loss]: Deleting a draft removes the order.\nNOTE: The header is long." + covered + "APPROVED",
+        "F1: NOT FIXED\nBLOCKING [AC-1]: The export drops the last row." + covered + "REJECTED",
+        "F1: NOT FIXED\nF2: FIXED\nNOTE: The log has a typo." + covered + "APPROVED",
+        # The retry: only a new minor finding is left.
+        "F1: FIXED\nNOTE: The test name is vague." + covered + "REJECTED",
+    ]
+    prompts = []
+    latest = []
+    turns = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, inputs = _agent(argv)
+        if edit:
+            turns.append(argv[-1])
+            (workspace / f"turn-{len(turns)}.ts").write_text("export {}\n")
+            return _text("Done")
+        prompts.append(argv[-1])
+        path = inputs / "latest.diff"
+        latest.append(path.read_text() if path.exists() else None)
+        return _text(answers[len(prompts) - 1])
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            error = failed["error"]
+            assert failed["state"] == "failed" and error["kind"] == "review" and failed["retryable"]
+            assert error["message"].startswith("Review failed after 3 rounds: blocking findings are still open. "
+                                               "Reviewer: F1 [data loss] Deleting a draft removes the order. Full")
+            details = error["details"]
+            assert details["check"] == "blocking_findings" and details["missingCriteria"] == []
+            assert [f["id"] for f in details["openFindings"]] == ["F1"]
+            assert details["notes"] == ["The header is long.", "The log has a typo."]
+            assert [[(f["id"], f["status"]) for f in r["findings"]] for r in details["roundHistory"]] == [
+                [("F1", "open")], [("F1", "not fixed"), ("F2", "open")], [("F1", "not fixed"), ("F2", "fixed")]]
+            assert ("AC check round 1 of 3 failed: covered AC-1; missing none; reviewer verdict approved; "
+                    "open findings F1") in job.messages()
+
+            job.retry("retry-1")
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert ["findings open: F1." in p for p in prompts] == [False, True, False, True]
+            assert "findings open: F1, F2." in prompts[2]
+            # Later rounds look at the last changes. The first round of an attempt reviews everything.
+            assert ["/input/latest.diff" in p for p in prompts] == [False, True, True, False]
+            assert "turn-3.ts" in latest[2] and "turn-2.ts" not in latest[2]
+            assert "open blocking findings first" in turns[3] and "open blocking findings first" not in turns[0]
+            review = Path(final["result"]["reviewFile"]).read_text()
+            assert "- F1 (fixed): [data loss] Deleting a draft removes the order." in review
+            assert all(f"- {note}" in review for note in (
+                "The header is long.", "The log has a typo.", "The test name is vague."))
         finally:
             job.store.close()
 
