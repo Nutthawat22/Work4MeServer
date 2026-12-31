@@ -15,6 +15,7 @@ from work4me.protocol import (
     parse_request,
     retry_fingerprint,
     submit_fingerprint,
+    submit_inputs,
 )
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -58,6 +59,13 @@ def test_optional_fields_and_normalisation():
     assert parse_request(submit(baseCommit=sha256)).base_commit == sha256
 
 
+def test_resume_review_keeps_older_fingerprints():
+    plain, off, on = (parse_request(submit(**extra)) for extra in ({}, {"resumeReview": False}, {"resumeReview": True}))
+    assert not plain.resume_review and on.resume_review
+    assert "resumeReview" not in submit_inputs(plain, "/r") and submit_inputs(on, "/r")["resumeReview"] is True
+    assert submit_fingerprint(plain, "/r") == submit_fingerprint(off, "/r") != submit_fingerprint(on, "/r")
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -79,6 +87,7 @@ def test_optional_fields_and_normalisation():
         {"integration": ["py\x00test"]},
         {"testEnvRef": "bad ref"},
         {"prompt": 7},
+        {"resumeReview": "yes"},
         {"planMd": "\ud800"},
         {"extra": True},
         {"planMd": ...},

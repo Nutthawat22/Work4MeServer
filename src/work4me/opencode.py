@@ -18,7 +18,16 @@ from .catalog import Plan
 from .check_integrity import require_preserved_checks
 from .config import DEFAULT_NODE_IMAGE, Settings, parse_env_file
 from .errors import ConfigError
-from .git_delivery import GitDeliveryError, commit_candidate, delivery_git, publish_candidate, publish_tested
+from .git_delivery import (
+    GitDeliveryError,
+    commit_candidate,
+    delete_round,
+    delivery_git,
+    load_round,
+    publish_candidate,
+    publish_tested,
+    save_round,
+)
 from .model import DOCUMENT_PATHS, checkpoint_index
 from .process import ProcessTimeout, run_process as _process
 from .profiles import SUITES, OfflineNodeExecutor, SuiteExecutor, SuiteRun, require_final_receipts
@@ -286,27 +295,40 @@ class OpenCodeExecutor:
     async def _review_loop(self, ctx: AttemptContext, root: Path) -> str:
         """Implement and review until the review approves every acceptance criterion.
 
+        Every round is saved in the repository until the job is delivered. A retry continues from
+        the job's last saved round, and a job submitted with `resumeReview` from any job's.
+
         Publishes the reviewed commit on the job's branch and returns it. No check runs
         here: testing starts only after the review has approved every criterion.
         """
         claim = ctx.claim
-        ctx.progress("prepare", "Opening an isolated checkout at the submitted commit")
-        session = await self._session(ctx, root, claim.base_commit, "implementation")
+        start = claim.base_commit
+        review = ""
+        saved = await load_round(claim)
+        if saved and (claim.inputs.get("resumeReview") or (claim.attempt > 1 and saved[1]["jobId"] == claim.job_id)):
+            start, record = saved
+            review = record["review"]
+            ctx.progress("prepare", f"Continuing from the code and review {record['jobId']} saved at {start}")
+        else:
+            ctx.progress("prepare", "Opening an isolated checkout at the submitted commit")
+        session = await self._session(ctx, root, start, "implementation")
+        if review:
+            (session.inputs / "review.md").write_text(review, encoding="utf-8")
         if checkpoint_index(claim.resume_checkpoint) < checkpoint_index("plan_recorded"):
             ctx.checkpoint("plan", "plan_recorded", "Prepared the submitted plan and specification")
         review_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review.md"
         unit, integration = (" ".join(claim.inputs[suite]) for suite in ("unit", "integration"))
-        review = ""
         uses_criteria = bool(required_criteria(claim.spec_md))
         history: list[dict[str, object]] = []
         for review_round in range(1, REVIEW_ROUNDS + 1):
             round_file = self._state_dir / f"{claim.job_id}-attempt-{claim.attempt}-review-round-{review_round}.md"
             ctx.progress("implement", f"Implementation turn {review_round} with {self._coding_model}")
-            correction = "Read /input/review.md and address the concrete findings in the current edits. " if review else ""
+            correction = ("The checkout already holds edits for this change. Read /input/review.md and address the "
+                          "concrete findings in them. ") if review else ""
             await self._agent(session.profile, session.workspace, session.inputs, edit=True,
                               prompt=self._implement_prompt(correction))
             await delivery_git(session.location, session.worktree, "add", "-A", "--", ":/")
-            diff = await self._staged_diff(session.location, session.worktree)
+            diff = await self._staged_diff(session.location, session.worktree, claim.base_commit)
             if not diff:
                 raise AttemptFailure("agent", "OpenCode finished without a source change", retryable=True, stage="implement")
             (session.inputs / "changes.diff").write_text(diff, encoding="utf-8", errors="surrogateescape")
@@ -356,6 +378,8 @@ class OpenCodeExecutor:
             (session.inputs / "review.md").write_text(review, encoding="utf-8")
             round_file.write_text(review, encoding="utf-8")
             review_file.write_text(review, encoding="utf-8")
+            tree = (await delivery_git(session.location, session.worktree, "write-tree")).strip()
+            await save_round(claim, session.local, tree, {"jobId": claim.job_id, "review": review})
             if approved:
                 break
         else:
@@ -810,6 +834,7 @@ class OpenCodeExecutor:
                     "reviewFile": self._review_file(claim),
                 }, f"Published {'reviewed (tests bypassed)' if self._test_bypass else 'tested'} commit {tested} "
                    f"on {claim.result_branch}")
+                await delete_round(claim)
         except GitDeliveryError as exc:
             raise AttemptFailure("git", str(exc), retryable=True) from exc
         except (OSError, ProcessTimeout) as exc:

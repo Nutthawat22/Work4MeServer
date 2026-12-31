@@ -97,7 +97,7 @@ By default, the OpenCode job runs in this order.
 2. **Publish the reviewed change.** Work4Me publishes commit 1 to `work4me/<jobId>` with the implementation and the `.e2e/implement/` record. The result preserves the reviewer's verdict and report path in `reviewVerdict` and `reviewFile`.
 3. **Check, repair and deliver.** Run both commands on the staged tree. Send failures back to the coding agent, review source repairs and verify the candidate in fresh checkouts. Advance the branch only after both final suites pass.
 
-The state folder keeps every review as `<jobId>-attempt-<n>-review-round-<r>.md`, and the last review of each attempt also as `<jobId>-attempt-<n>-review.md`. If a retry has a recorded reviewed commit, it resumes from that commit. Each OpenCode session may run for up to 60 minutes.
+The state folder keeps every review as `<jobId>-attempt-<n>-review-round-<r>.md`, and the last review of each attempt also as `<jobId>-attempt-<n>-review.md`. If a retry has a recorded reviewed commit, it resumes from that commit. Otherwise it continues from the code and review of the job's last review round. Each OpenCode session may run for up to 60 minutes.
 
 When testing is enabled, the Node/npm path uses a root `package.json` and `package-lock.json` and defaults to the local Docker image `node:22-bookworm-slim`. Set `WORK4ME_NODE_IMAGE` to use a different image. Custom images and stack profile images must already be available locally. Work4Me synchronizes the lockfile as needed, installs locked dependencies with lifecycle scripts disabled, and runs both commands in offline containers. If npm reports a stale base lockfile, Work4Me regenerates it once before asking for code repairs. It retries lockfile generation and peer resolution failures during installation with `--legacy-peer-deps`.
 
@@ -212,12 +212,22 @@ The caller sends one JSON object as the text of a `session/prompt`. The five ope
 ```json
 {"version": 1, "op": "submit", "requestId": "…", "repository": "/abs/path", "baseCommit": "<full sha>",
  "planMd": "…", "specMd": "…", "testProfile": "…", "unit": ["…"], "integration": ["…"],
- "testEnvRef": "… (optional)", "prompt": "… (optional)"}
+ "testEnvRef": "… (optional)", "prompt": "… (optional)", "resumeReview": false}
 {"version": 1, "op": "status", "jobId": "j1"}
 {"version": 1, "op": "follow", "jobId": "j1", "afterSeq": 0}
 {"version": 1, "op": "retry", "requestId": "…", "jobId": "j1"}
 {"version": 1, "op": "cancel", "jobId": "j1"}
 ```
+
+**Continue earlier work with `resumeReview`.** The `opencode` runner saves the code and review of every review round in the submitted repository, under `refs/work4me/reviews/`. It keeps them until a job for that work is delivered, so they also survive a later failure in testing, a cancel or a daemon stop.
+
+- Submit a new job with `"resumeReview": true` to start from the last saved round of any job with the same repository, `baseCommit` and `specMd`. The plan, prompt and commands may differ.
+- Without a match, or without the field, the job starts from `baseCommit`.
+- Saved code counts as unreviewed. The new job reviews the whole change and runs every test before delivery.
+- A `retry` of the same job needs no field. It continues by itself.
+- Restart a daemon that was running before this field existed. It rejects unknown fields.
+
+**Cancel an acceptance criterion with `[obsolete`.** Put the marker right after the ID in `specMd`, as in `AC-15 [obsolete; reason: replaced by AC-20]` or `**AC-15** [obsolete]`. The ID then counts as cancelled everywhere in the specification.
 
 `cancel` stops a queued or running job. It replies with the job snapshot once the job is terminal. The attempt fails with error kind `cancelled` and stays retryable. A job that has already finished is returned unchanged.
 
@@ -246,7 +256,7 @@ work4me-fixture: {"failBefore": "tests_passed", "kind": "setup", "retryable": tr
 
 ## Use as the AI-SDLC Code implementer
 
-[`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) is a skill folder for AI-SDLC's external Code stage. Its launcher `bin/work4me-acp` runs `work4me ai-sdlc-acp`. That ACP agent accepts AI-SDLC's configure and status extension methods and its plain-text request. It submits one job, then delivers the result tree into the Code worktree. In `commit` mode, the worktree's branch moves to one new commit. In `working_tree` mode, the change is applied uncommitted. `session/cancel`, SIGTERM, a closed stdin, and AI-SDLC's deadline all cancel the job.
+[`ai-sdlc-provider/`](ai-sdlc-provider/SKILL.md) is a skill folder for AI-SDLC's external Code stage. Its launcher `bin/work4me-acp` runs `work4me ai-sdlc-acp`. That ACP agent accepts AI-SDLC's configure and status extension methods and its plain-text request. It submits one job, then delivers the result tree into the Code worktree. In `commit` mode, the worktree's branch moves to one new commit. In `working_tree` mode, the change is applied uncommitted. For a Code retry (`continueWorktree`), it submits a new job with `resumeReview`, so the job continues from the code and review the failed one saved. `session/cancel`, SIGTERM, a closed stdin, and AI-SDLC's deadline all cancel the job.
 
 With testing explicitly disabled, `outcome: passed` means the reviewed change reached the Code worktree. AI-SDLC's separate Test stage is outside this bypass. A daemon job that fails after review leaves the reviewed change on `work4me/<jobId>` for inspection. The adapter reports `failed_phase`, `review_passed`, `reviewed_commit` and `review_branch`. A review failure also exposes the daemon's structured details as `error_details`.
 

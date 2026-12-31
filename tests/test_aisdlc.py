@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -260,6 +262,60 @@ def test_continue_worktree_carries_changes_into_the_first_commit(service, acp_cl
     assert result["outcome"] == "passed", result
     assert "carried.txt" in git("show", "--name-only", "--format=", "HEAD", cwd=worktree).splitlines()
     assert git("status", "--porcelain", cwd=worktree) == ""
+
+
+def _fake_command(path: Path, body: str) -> None:
+    path.write_text(f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\nargv = sys.argv\n{body}")
+    path.chmod(0o700)
+
+
+def test_a_code_retry_continues_after_a_failure_in_testing(service, acp_clients, workdir, worktree):
+    """A real daemon and adapter. Only the sandbox and Docker commands are scripted."""
+    tools = workdir / "bin"
+    tools.mkdir()
+    down = workdir / "docker-down"
+    down.touch()
+    _fake_command(tools / "opencode", "")
+    _fake_command(tools / "bwrap", """
+workspace = Path(argv[argv.index("/workspace") - 1])
+if "Implement the scoped change" in argv[-1]:
+    with (workspace / "feature.txt").open("a") as stream:
+        stream.write("turn\\n")
+    text = "Done"
+else:
+    text = "Fine.\\nCOVERED: AC-1\\nVERDICT: APPROVED"
+print(json.dumps({"type": "text", "part": {"text": text}}))
+""")
+    _fake_command(tools / "docker", f"""
+if argv[1] == "image":
+    print("sha256:image")
+elif argv[1] == "run" and "ci" in argv:
+    mount = argv[argv.index("--mount") + 1]
+    (Path(mount.split("src=")[1].split(",dst=")[0]) / "node_modules").mkdir()
+elif argv[1] == "run" and os.path.exists({str(down)!r}):
+    sys.exit(125)
+""")
+    auth = workdir / "auth.json"
+    auth.write_text("{}")
+    env, _ = service(WORK4ME_RUNNER="opencode", WORK4ME_CODING_MODEL="test/script", WORK4ME_OPENCODE_AUTH=str(auth),
+                     PATH=f"{tools}:{os.environ['PATH']}", XDG_STATE_HOME=str(workdir / "xdg-state"))
+    client = acp_clients(env, command="ai-sdlc-acp")
+    base = git("rev-parse", "HEAD", cwd=worktree)
+
+    session, _ = _configure(client, worktree)
+    _, failed = _run(client, session)
+    assert failed["outcome"] == "failed" and failed["failed_phase"] == "setup" and failed["review_passed"], failed
+    assert git("rev-parse", "HEAD", cwd=worktree) == base and git("status", "--porcelain", cwd=worktree) == ""
+
+    down.unlink()
+    session, _ = _configure(client, worktree, continueWorktree=True)
+    _, result = _run(client, session, REQUEST + "\n--- Retry #1 ---\nThe previous attempt failed.\n")
+    assert result["outcome"] == "passed", result
+    assert result["job_id"] == "j2"
+    # One line per implementation turn: the new job added its turn to the saved one.
+    assert (worktree / "feature.txt").read_text() == "turn\nturn\n"
+    assert git("rev-parse", "HEAD^", cwd=worktree) == base
+    assert git("for-each-ref", "refs/work4me/reviews", cwd=worktree) == ""
 
 
 def test_refusals_are_readable(service, acp_clients, workdir, worktree, repo):

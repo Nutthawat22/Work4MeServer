@@ -465,6 +465,9 @@ class AiSdlcBridge(AcpBridge):
             "testProfile": config.checks.profile, "unit": config.checks.unit, "integration": config.checks.integration,
             "prompt": text,
         }
+        if config.continue_worktree:
+            # AI-SDLC retries its Code stage with a new job: go on from what the failed one left.
+            submit["resumeReview"] = True
         ack = await self._call(submit)
         job.job_id = ack["jobId"]
         self._update(job, job_id=job.job_id, phase="queued", message=f"Submitted Work4Me job {job.job_id}")

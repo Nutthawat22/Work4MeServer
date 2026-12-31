@@ -63,13 +63,16 @@ class Job:
     def __init__(self, repo, workdir, request, settings):
         self.store = Store(workdir / "opencode.db")
         self.metadata = settings.job_settings()
-        common = str(repo.path / ".git")
-        self.store.create_job(request, common, submit_fingerprint(request, common), self.metadata)
+        self.common = str(repo.path / ".git")
+        self.submit(request)
         self.runner = JobRunner(self.store, OpenCodeExecutor(settings), self.metadata)
 
-    async def attempt(self):
+    async def attempt(self, job_no=1):
         await self.runner._run_attempt(self.store.claim_next(self.metadata))
-        return self.store.snapshot(1)
+        return self.store.snapshot(job_no)
+
+    def submit(self, request):
+        self.store.create_job(request, self.common, submit_fingerprint(request, self.common), self.metadata)
 
     def retry(self, request_id):
         self.store.accept_retry(parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": request_id}),
@@ -586,6 +589,106 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
             assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2, AC-3; reviewer verdict rejected"
                     in messages)
             assert messages[-1].startswith("Failed (review, retryable): AC check failed after 3 review rounds")
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def _saved_rounds(repo):
+    return git("for-each-ref", "--format=%(objectname)", "refs/work4me/reviews", cwd=repo.path).split()
+
+
+def test_a_retry_after_a_failed_review_continues_from_the_last_round(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    settings = replace(settings, opencode_tests=False)
+    seen = []
+    reviews = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, inputs = _agent(argv)
+        if edit:
+            feature = workspace / "feature.ts"
+            before = feature.read_text() if feature.exists() else ""
+            seen.append((before, (inputs / "review.md").read_text() if (inputs / "review.md").exists() else None))
+            feature.write_text(f"{before}turn {len(seen)}\n")
+            return _text("Done")
+        reviews.append((inputs / "changes.diff").read_text())
+        return _text(f"Finding {len(reviews)}.\nCOVERED: none\nVERDICT: REJECTED" if len(reviews) < 4 else APPROVED)
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["state"] == "failed" and failed["error"]["kind"] == "review"
+            # The saved round is not a candidate and passed no review.
+            assert job.store.git_candidate(1) is None and job.store.reviewed_commit(1) is None
+            [saved] = _saved_rounds(repo)
+            assert git("rev-parse", f"{saved}^", cwd=repo.path) == repo.sha
+            assert git("branch", "--list", "work4me/j1", cwd=repo.path) == ""
+
+            job.retry("retry-1")
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert seen[0] == ("", None)
+            before, review = seen[3]
+            assert before == "turn 1\nturn 2\nturn 3\n" and "Finding 3." in review
+            # The review still covers the whole change against the submitted base.
+            assert all(f"+turn {n}" in reviews[3] for n in (1, 2, 3, 4))
+            assert git("rev-parse", f"{final['result']['reviewedCommit']}^", cwd=repo.path) == repo.sha
+            assert f"Continuing from the code and review j1 saved at {saved}" in job.messages()
+            assert _saved_rounds(repo) == []
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("overrides, continues", [
+    ({"resumeReview": True}, True),
+    ({}, False),
+    ({"resumeReview": True, "specMd": "# Specification\n- AC-1 Export as CSV\n"}, False),
+])
+def test_a_new_job_continues_only_when_asked_and_only_for_the_same_spec(repo, workdir, monkeypatch, overrides, continues):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    started_from = []
+    reviews = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            edit, workspace, _ = _agent(argv)
+            if not edit:
+                reviews.append(argv)
+                return _text(APPROVED)
+            feature = workspace / "feature.ts"
+            started_from.append(feature.read_text() if feature.exists() else "")
+            feature.write_text(f"{started_from[-1]}turn {len(started_from)}\n")
+            return _text("Done")
+        if argv[1] == "image":
+            return 0, b"sha256:image", b""
+        if "ci" in argv:
+            (_mount(argv) / "node_modules").mkdir()
+            return 0, b"", b""
+        # Docker fails the first job after its review has passed.
+        return (125, b"", b"Docker unavailable") if len(started_from) == 1 else (0, b"", b"")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["error"]["kind"] == "setup" and failed["reviewedCommit"]
+            fields = {"testProfile": "node-npm", "testEnvRef": None, "unit": ["npm", "run", "lint"],
+                      "integration": ["npm", "run", "build"], "specMd": "# Specification\n- AC-1 Export\n"}
+            job.submit(parse_request(submit_request(repo, "second", **{**fields, **overrides})))
+            final = await job.attempt(2)
+            assert final["state"] == "complete", final
+            assert started_from == ["", "turn 1\n" if continues else ""]
+            # The second job had its own review and ran both suites.
+            assert len(reviews) == 2 and final["result"]["unit"] == final["result"]["integration"] == "passed"
         finally:
             job.store.close()
 
