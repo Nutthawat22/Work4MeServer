@@ -63,13 +63,16 @@ class Job:
     def __init__(self, repo, workdir, request, settings):
         self.store = Store(workdir / "opencode.db")
         self.metadata = settings.job_settings()
-        common = str(repo.path / ".git")
-        self.store.create_job(request, common, submit_fingerprint(request, common), self.metadata)
+        self.common = str(repo.path / ".git")
+        self.submit(request)
         self.runner = JobRunner(self.store, OpenCodeExecutor(settings), self.metadata)
 
-    async def attempt(self):
+    async def attempt(self, job_no=1):
         await self.runner._run_attempt(self.store.claim_next(self.metadata))
-        return self.store.snapshot(1)
+        return self.store.snapshot(job_no)
+
+    def submit(self, request):
+        self.store.create_job(request, self.common, submit_fingerprint(request, self.common), self.metadata)
 
     def retry(self, request_id):
         self.store.accept_retry(parse_request({"version": 1, "op": "retry", "jobId": "j1", "requestId": request_id}),
@@ -475,6 +478,41 @@ def test_ac_check_passes_when_every_ac_is_covered_even_if_the_reviewer_rejects(r
     asyncio.run(run())
 
 
+def test_a_cancelled_ac_does_not_block_the_ac_check(repo, workdir, monkeypatch):
+    _, settings = _setup(repo, workdir, monkeypatch)
+    request = parse_request(submit_request(repo, "cancelled-ac", testProfile="node-npm", testEnvRef=None,
+                                           unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
+                                           specMd="# Specification\n- AC-1 Export\n- AC-15 [obsolete; reason: The "
+                                                  "requester accepts it]: Given isInUse\n- AC-2 Undo, as AC-15 did\n"))
+    settings = replace(settings, opencode_tests=False)
+    prompts = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, _ = _agent(argv)
+        if edit:
+            (workspace / "feature.ts").write_text(f"turn {len(prompts)}\n")
+            return _text("Done")
+        prompts.append(argv[-1])
+        return _text("AC-2 is missing.\nCOVERED: AC-1\nVERDICT: REJECTED" if len(prompts) == 1
+                     else "Good.\nCOVERED: AC-1, AC-15, AC-2\nVERDICT: APPROVED")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert final["result"]["acCoverage"] == ["AC-1", "AC-2"]
+            assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2; reviewer verdict rejected"
+                    in job.messages())
+            assert all("obsolete and out of scope: AC-15." in prompt for prompt in prompts)
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
 def test_a_spec_without_ac_ids_still_needs_the_reviewers_approval(repo, workdir, monkeypatch):
     request, settings = _setup(repo, workdir, monkeypatch)
     request = parse_request(submit_request(repo, "no-acs", testProfile="node-npm", testEnvRef=None,
@@ -511,6 +549,7 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
     request = parse_request(submit_request(repo, "missing-acs", testProfile="node-npm", testEnvRef=None,
                                            unit=["npm", "run", "lint"], integration=["npm", "run", "build"],
                                            specMd="# Specification\n- AC-1 Export\n- AC-2 Retry\n- AC-3 Undo\n"))
+    reviews = []
 
     async def execution(*argv, timeout):
         if argv[0] == "docker":
@@ -519,7 +558,9 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
         if edit:
             (workspace / "feature.ts").write_text("export const x = 1\n")
             return _text("Done")
-        return _text("AC-2 is missing when the export fails.\nThe header is fine.\n\nOther notes.\n"
+        reviews.append(argv)
+        return _text("AC-2 is missing when the export fails.\nThe header is fine.\n\n"
+                     f"Notes from round {len(reviews)}.\n"
                      "COVERED: AC-1\nVERDICT: REJECTED")
 
     monkeypatch.setattr("work4me.opencode._process", execution)
@@ -539,10 +580,179 @@ def test_a_failed_ac_check_names_the_missing_criteria_with_details(repo, workdir
             assert details["reviewerVerdict"] == "rejected"
             assert details["reviewFile"] == str(workdir / "j1-attempt-1-review.md")
             assert [r["missing"] for r in details["roundHistory"]] == [["AC-2", "AC-3"]] * 3
+            # Every round keeps its own review, and reviewFile holds the last one.
+            files = [Path(r["reviewFile"]) for r in details["roundHistory"]]
+            assert files == [workdir / f"j1-attempt-1-review-round-{n}.md" for n in (1, 2, 3)]
+            assert all(f"Notes from round {n}." in path.read_text() for n, path in enumerate(files, 1))
+            assert Path(details["reviewFile"]).read_text() == files[-1].read_text()
             messages = job.messages()
             assert ("AC check round 1 of 3 failed: covered AC-1; missing AC-2, AC-3; reviewer verdict rejected"
                     in messages)
             assert messages[-1].startswith("Failed (review, retryable): AC check failed after 3 review rounds")
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def _saved_rounds(repo):
+    return git("for-each-ref", "--format=%(objectname)", "refs/work4me/reviews", cwd=repo.path).split()
+
+
+def test_a_retry_after_a_failed_review_continues_from_the_last_round(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    settings = replace(settings, opencode_tests=False)
+    seen = []
+    reviews = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, inputs = _agent(argv)
+        if edit:
+            feature = workspace / "feature.ts"
+            before = feature.read_text() if feature.exists() else ""
+            seen.append((before, (inputs / "review.md").read_text() if (inputs / "review.md").exists() else None))
+            feature.write_text(f"{before}turn {len(seen)}\n")
+            return _text("Done")
+        reviews.append((inputs / "changes.diff").read_text())
+        return _text(f"Finding {len(reviews)}.\nCOVERED: none\nVERDICT: REJECTED" if len(reviews) < 4 else APPROVED)
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["state"] == "failed" and failed["error"]["kind"] == "review"
+            # The saved round is not a candidate and passed no review.
+            assert job.store.git_candidate(1) is None and job.store.reviewed_commit(1) is None
+            [saved] = _saved_rounds(repo)
+            assert git("rev-parse", f"{saved}^", cwd=repo.path) == repo.sha
+            assert git("branch", "--list", "work4me/j1", cwd=repo.path) == ""
+
+            job.retry("retry-1")
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert seen[0] == ("", None)
+            before, review = seen[3]
+            assert before == "turn 1\nturn 2\nturn 3\n" and "Finding 3." in review
+            # The review still covers the whole change against the submitted base.
+            assert all(f"+turn {n}" in reviews[3] for n in (1, 2, 3, 4))
+            assert git("rev-parse", f"{final['result']['reviewedCommit']}^", cwd=repo.path) == repo.sha
+            assert f"Continuing from the code and review j1 saved at {saved}" in job.messages()
+            assert _saved_rounds(repo) == []
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+def test_open_blocking_findings_fail_the_review_until_they_are_fixed(repo, workdir, monkeypatch):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    settings = replace(settings, opencode_tests=False)
+    covered = "\nCOVERED: AC-1\nVERDICT: "
+    answers = [
+        "BLOCKING [data loss]: Deleting a draft removes the order.\nNOTE: The header is long." + covered + "APPROVED",
+        "F1: NOT FIXED\nBLOCKING [AC-1]: The export drops the last row." + covered + "REJECTED",
+        "F1: NOT FIXED\nF2: FIXED\nNOTE: The log has a typo." + covered + "APPROVED",
+        # The retry: only a new minor finding is left.
+        "F1: FIXED\nNOTE: The test name is vague." + covered + "REJECTED",
+    ]
+    prompts = []
+    latest = []
+    turns = []
+
+    async def execution(*argv, timeout):
+        edit, workspace, inputs = _agent(argv)
+        if edit:
+            turns.append(argv[-1])
+            (workspace / f"turn-{len(turns)}.ts").write_text("export {}\n")
+            return _text("Done")
+        prompts.append(argv[-1])
+        path = inputs / "latest.diff"
+        latest.append(path.read_text() if path.exists() else None)
+        return _text(answers[len(prompts) - 1])
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            error = failed["error"]
+            assert failed["state"] == "failed" and error["kind"] == "review" and failed["retryable"]
+            assert error["message"].startswith("Review failed after 3 rounds: blocking findings are still open. "
+                                               "Reviewer: F1 [data loss] Deleting a draft removes the order. Full")
+            details = error["details"]
+            assert details["check"] == "blocking_findings" and details["missingCriteria"] == []
+            assert [f["id"] for f in details["openFindings"]] == ["F1"]
+            assert details["notes"] == ["The header is long.", "The log has a typo."]
+            assert [[(f["id"], f["status"]) for f in r["findings"]] for r in details["roundHistory"]] == [
+                [("F1", "open")], [("F1", "not fixed"), ("F2", "open")], [("F1", "not fixed"), ("F2", "fixed")]]
+            assert ("AC check round 1 of 3 failed: covered AC-1; missing none; reviewer verdict approved; "
+                    "open findings F1") in job.messages()
+
+            job.retry("retry-1")
+            final = await job.attempt()
+            assert final["state"] == "complete", final
+            assert ["findings open: F1." in p for p in prompts] == [False, True, False, True]
+            assert "findings open: F1, F2." in prompts[2]
+            # Later rounds look at the last changes. The first round of an attempt reviews everything.
+            assert ["/input/latest.diff" in p for p in prompts] == [False, True, True, False]
+            assert "turn-3.ts" in latest[2] and "turn-2.ts" not in latest[2]
+            assert "open blocking findings first" in turns[3] and "open blocking findings first" not in turns[0]
+            review = Path(final["result"]["reviewFile"]).read_text()
+            assert "- F1 (fixed): [data loss] Deleting a draft removes the order." in review
+            assert all(f"- {note}" in review for note in (
+                "The header is long.", "The log has a typo.", "The test name is vague."))
+        finally:
+            job.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("overrides, continues", [
+    ({"resumeReview": True}, True),
+    ({}, False),
+    ({"resumeReview": True, "specMd": "# Specification\n- AC-1 Export as CSV\n"}, False),
+])
+def test_a_new_job_continues_only_when_asked_and_only_for_the_same_spec(repo, workdir, monkeypatch, overrides, continues):
+    request, settings = _setup(repo, workdir, monkeypatch)
+    started_from = []
+    reviews = []
+
+    async def execution(*argv, timeout):
+        if argv[0] == "bwrap":
+            edit, workspace, _ = _agent(argv)
+            if not edit:
+                reviews.append(argv)
+                return _text(APPROVED)
+            feature = workspace / "feature.ts"
+            started_from.append(feature.read_text() if feature.exists() else "")
+            feature.write_text(f"{started_from[-1]}turn {len(started_from)}\n")
+            return _text("Done")
+        if argv[1] == "image":
+            return 0, b"sha256:image", b""
+        if "ci" in argv:
+            (_mount(argv) / "node_modules").mkdir()
+            return 0, b"", b""
+        # Docker fails the first job after its review has passed.
+        return (125, b"", b"Docker unavailable") if len(started_from) == 1 else (0, b"", b"")
+
+    monkeypatch.setattr("work4me.opencode._process", execution)
+
+    async def run():
+        job = Job(repo, workdir, request, settings)
+        try:
+            failed = await job.attempt()
+            assert failed["error"]["kind"] == "setup" and failed["reviewedCommit"]
+            fields = {"testProfile": "node-npm", "testEnvRef": None, "unit": ["npm", "run", "lint"],
+                      "integration": ["npm", "run", "build"], "specMd": "# Specification\n- AC-1 Export\n"}
+            job.submit(parse_request(submit_request(repo, "second", **{**fields, **overrides})))
+            final = await job.attempt(2)
+            assert final["state"] == "complete", final
+            assert started_from == ["", "turn 1\n" if continues else ""]
+            # The second job had its own review and ran both suites.
+            assert len(reviews) == 2 and final["result"]["unit"] == final["result"]["integration"] == "passed"
         finally:
             job.store.close()
 

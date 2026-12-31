@@ -44,6 +44,7 @@ _FIELDS = {
             "integration",
             "testEnvRef",
             "prompt",
+            "resumeReview",
         }
     ),
     "status": frozenset({"version", "op", "jobId"}),
@@ -66,6 +67,8 @@ class SubmitRequest:
     integration: tuple[str, ...]
     test_env_ref: str | None
     prompt: str | None
+    #: Continue from the code and review an earlier job with the same repository, base and spec left behind.
+    resume_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,6 +230,9 @@ def _parse_submit(obj: dict[str, Any]) -> SubmitRequest:
     prompt = obj.get("prompt")
     if prompt is not None:
         prompt = _string(obj, "prompt", max_bytes=MAX_PROMPT_BYTES, nul_ok=True)
+    resume_review = obj.get("resumeReview", False)
+    if not isinstance(resume_review, bool):
+        raise _invalid("resumeReview must be true or false", "resumeReview")
     return SubmitRequest(
         request_id=request_id,
         repository=repository,
@@ -238,6 +244,7 @@ def _parse_submit(obj: dict[str, Any]) -> SubmitRequest:
         integration=validate_argv(obj, "integration"),
         test_env_ref=test_env_ref,
         prompt=prompt,
+        resume_review=resume_review,
     )
 
 
@@ -262,6 +269,8 @@ def submit_inputs(req: SubmitRequest, repository_identity: str) -> dict[str, Any
         "integration": list(req.integration),
         "testEnvRef": req.test_env_ref,
         "promptSha256": None if req.prompt is None else sha256_text(req.prompt),
+        # Only when set, so requests accepted before this field existed keep their fingerprint.
+        **({"resumeReview": True} if req.resume_review else {}),
     }
 
 

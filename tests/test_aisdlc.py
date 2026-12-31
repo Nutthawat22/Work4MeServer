@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,7 +14,7 @@ from conftest import Repo, follow, git, status
 
 from work4me.aisdlc import Refusal, discover_checks, split_request, task_title
 from work4me.aisdlc import AiSdlcBridge, Base, Checks, Config, Job
-from work4me.opencode import covered_criteria, uncovered_criteria
+from work4me.opencode import covered_criteria, track_findings, uncovered_criteria
 
 CONFIGURE = "_work4me/session/configure"  # the ACP SDK adds the leading underscore on the wire
 STATUS = "_work4me/job/status"
@@ -95,6 +97,54 @@ def test_uncovered_criteria():
     assert uncovered_criteria(spec, "COVERED: AC-3, AC-1\nVERDICT: APPROVED") == ["AC-2"]
     assert uncovered_criteria(spec, "COVERED: AC-1, AC-2, AC-3") == []
     assert uncovered_criteria("no criteria", "COVERED: none") == []
+
+
+@pytest.mark.parametrize("line", [
+    "AC-15 [obsolete; reason: The requester accepts the risk]: Given isInUse is true, then the call fails.",
+    "- **AC-15** [obsolete]: Given isInUse is true, then the call fails.",
+    "- **AC-15 [obsolete; reason: dropped]** Given isInUse is true, then the call fails.",
+])
+def test_an_obsolete_criterion_is_never_uncovered(line):
+    spec = f"- AC-1 a\n{line}\n- AC-16 replaces AC-15\n"
+    assert uncovered_criteria(spec, "COVERED: AC-1, AC-16") == []
+    assert uncovered_criteria(spec, "COVERED: none") == ["AC-1", "AC-16"]
+
+
+def test_obsolete_must_follow_the_criterion_id():
+    spec = "- AC-1 mark the record [obsolete]\n- AC-2\n[obsolete notes]\n"
+    assert uncovered_criteria(spec, "COVERED: none") == ["AC-1", "AC-2"]
+
+
+def test_only_data_loss_or_an_active_criterion_blocks():
+    spec = "- AC-1 a\n- AC-15 [obsolete]: b\n"
+    review = """The change is close.
+BLOCKING [data loss]: Saving twice drops the first row.
+- **BLOCKING [AC-1]**: The export is empty.
+2. BLOCKING: The reviewer forgot the tag.
+BLOCKING [AC-15]: The cancelled behaviour is gone.
+BLOCKING [style]: The name is unclear.
+BLOCKING: none
+NOTE: The old importer already had this bug.
+COVERED: AC-1
+VERDICT: REJECTED"""
+    findings, notes = track_findings(spec, review, [])
+    assert findings == [
+        {"id": "F1", "text": "[data loss] Saving twice drops the first row.", "status": "open"},
+        {"id": "F2", "text": "[AC-1] The export is empty.", "status": "open"},
+        {"id": "F3", "text": "The reviewer forgot the tag.", "status": "open"},
+    ]
+    assert notes == ["[AC-15] The cancelled behaviour is gone.", "[style] The name is unclear.",
+                     "The old importer already had this bug."]
+
+
+def test_every_earlier_finding_is_fixed_or_not_fixed():
+    earlier = [{"id": f"F{n}", "text": f"finding {n}", "status": status}
+               for n, status in enumerate(("open", "not fixed", "open", "fixed", "fixed"), 1)]
+    review = "F1: FIXED\n- **F2**: not fixed, see save()\nF5: NOT FIXED\nBLOCKING [AC-1]: New.\nVERDICT: REJECTED"
+    findings, _ = track_findings("AC-1 a", review, earlier)
+    # F3 has no answer, so it stays open. F4 was fixed before and F5 came back.
+    assert [(f["id"], f["status"]) for f in findings] == [
+        ("F1", "fixed"), ("F2", "not fixed"), ("F3", "not fixed"), ("F4", "fixed"), ("F5", "not fixed"), ("F6", "open")]
 
 
 def test_record_uses_the_code_manifest_coverage_shape(tmp_path):
@@ -244,6 +294,60 @@ def test_continue_worktree_carries_changes_into_the_first_commit(service, acp_cl
     assert result["outcome"] == "passed", result
     assert "carried.txt" in git("show", "--name-only", "--format=", "HEAD", cwd=worktree).splitlines()
     assert git("status", "--porcelain", cwd=worktree) == ""
+
+
+def _fake_command(path: Path, body: str) -> None:
+    path.write_text(f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\nargv = sys.argv\n{body}")
+    path.chmod(0o700)
+
+
+def test_a_code_retry_continues_after_a_failure_in_testing(service, acp_clients, workdir, worktree):
+    """A real daemon and adapter. Only the sandbox and Docker commands are scripted."""
+    tools = workdir / "bin"
+    tools.mkdir()
+    down = workdir / "docker-down"
+    down.touch()
+    _fake_command(tools / "opencode", "")
+    _fake_command(tools / "bwrap", """
+workspace = Path(argv[argv.index("/workspace") - 1])
+if "Implement the scoped change" in argv[-1]:
+    with (workspace / "feature.txt").open("a") as stream:
+        stream.write("turn\\n")
+    text = "Done"
+else:
+    text = "Fine.\\nCOVERED: AC-1\\nVERDICT: APPROVED"
+print(json.dumps({"type": "text", "part": {"text": text}}))
+""")
+    _fake_command(tools / "docker", f"""
+if argv[1] == "image":
+    print("sha256:image")
+elif argv[1] == "run" and "ci" in argv:
+    mount = argv[argv.index("--mount") + 1]
+    (Path(mount.split("src=")[1].split(",dst=")[0]) / "node_modules").mkdir()
+elif argv[1] == "run" and os.path.exists({str(down)!r}):
+    sys.exit(125)
+""")
+    auth = workdir / "auth.json"
+    auth.write_text("{}")
+    env, _ = service(WORK4ME_RUNNER="opencode", WORK4ME_CODING_MODEL="test/script", WORK4ME_OPENCODE_AUTH=str(auth),
+                     PATH=f"{tools}:{os.environ['PATH']}", XDG_STATE_HOME=str(workdir / "xdg-state"))
+    client = acp_clients(env, command="ai-sdlc-acp")
+    base = git("rev-parse", "HEAD", cwd=worktree)
+
+    session, _ = _configure(client, worktree)
+    _, failed = _run(client, session)
+    assert failed["outcome"] == "failed" and failed["failed_phase"] == "setup" and failed["review_passed"], failed
+    assert git("rev-parse", "HEAD", cwd=worktree) == base and git("status", "--porcelain", cwd=worktree) == ""
+
+    down.unlink()
+    session, _ = _configure(client, worktree, continueWorktree=True)
+    _, result = _run(client, session, REQUEST + "\n--- Retry #1 ---\nThe previous attempt failed.\n")
+    assert result["outcome"] == "passed", result
+    assert result["job_id"] == "j2"
+    # One line per implementation turn: the new job added its turn to the saved one.
+    assert (worktree / "feature.txt").read_text() == "turn\nturn\n"
+    assert git("rev-parse", "HEAD^", cwd=worktree) == base
+    assert git("for-each-ref", "refs/work4me/reviews", cwd=worktree) == ""
 
 
 def test_refusals_are_readable(service, acp_clients, workdir, worktree, repo):

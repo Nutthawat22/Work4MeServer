@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import uuid4
 
 from .gitrepo import run_git
 from .model import DOCUMENT_PATHS
+from .protocol import canonical_json
 from .store import Claim
 
 
@@ -84,6 +88,36 @@ async def _check_checkout(claim: Claim, ref: str) -> None:
     worktrees = await _git(claim, "worktree", "list", "--porcelain", "-z")
     if f"branch {ref}" in worktrees.split("\0"):
         raise GitDeliveryError(f"{claim.result_branch} is checked out in a worktree")
+
+
+def _saved_ref(claim: Claim) -> str:
+    """Where every job with this repository, base commit and specification saves its reviewed rounds."""
+    key = hashlib.sha256(canonical_json([claim.repository, claim.base_commit, claim.spec_md])).hexdigest()
+    return f"refs/work4me/reviews/{key}"
+
+
+async def save_round(claim: Claim, local: Claim, tree: str, record: dict[str, Any]) -> None:
+    """Keep `tree` and its review `record` as the starting point of a later attempt or job.
+
+    It is unverified work: it never becomes a candidate or a reviewed commit by itself.
+    """
+    message = f"Work4Me saved round of {claim.job_id}\n\n{json.dumps(record)}\n"
+    commit = (await _git(local, "commit-tree", tree, "-p", claim.base_commit, data=message.encode("utf-8"))).strip()
+    await _git(claim, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", local.repository,
+               f"+{commit}:{_saved_ref(claim)}")
+
+
+async def load_round(claim: Claim) -> tuple[str, dict[str, Any]] | None:
+    """The saved commit and its record, or None."""
+    commit = await _branch_head(claim, _saved_ref(claim))
+    if commit is None:
+        return None
+    # Headers, subject and record are separated by blank lines.
+    return commit, json.loads((await _git(claim, "cat-file", "commit", commit)).split("\n\n", 2)[2])
+
+
+async def delete_round(claim: Claim) -> None:
+    await _git(claim, "update-ref", "-d", _saved_ref(claim))
 
 
 async def publish_candidate(claim: Claim, commit: str) -> None:
